@@ -10,9 +10,10 @@ name: Build iOS IPA (unsigned, v0.52.1)
 #
 # If the fork's default branch carries patch files at its root, they are applied
 # to the tag tree before the build, in this order: ja-monitor.patch (Japanese
-# localization and the Monitor screen), then iphone17-stage1.patch (iPhone 17
-# stability diagnostics). Missing files are skipped; without any, the stock tag
-# is built unchanged.
+# localization and the Monitor screen), iphone17-stage1.patch (iPhone 17
+# stability diagnostics), then stage2-ui.patch (chat view structure fix for
+# the iOS 27 SwiftUI crash). Missing files are skipped; without any, the stock
+# tag is built unchanged.
 
 on:
   workflow_dispatch:
@@ -43,7 +44,7 @@ jobs:
       - name: Apply the fork's patches, if it carries any
         if: ${{ !inputs.skip_patches }}
         run: |
-          for p in ja-monitor.patch iphone17-stage1.patch; do
+          for p in ja-monitor.patch iphone17-stage1.patch stage2-ui.patch; do
             if [ -f "fork-files/$p" ]; then
               git apply --check "fork-files/$p"
               git apply "fork-files/$p"
