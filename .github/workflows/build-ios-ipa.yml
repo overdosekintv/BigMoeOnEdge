@@ -16,6 +16,11 @@ name: Build iOS IPA (unsigned, v0.52.1)
 
 on:
   workflow_dispatch:
+    inputs:
+      skip_patches:
+        description: "Build the stock tag with no fork patches (for A/B diagnosis)"
+        type: boolean
+        default: false
 
 jobs:
   build-ios:
@@ -36,6 +41,7 @@ jobs:
           path: fork-files
 
       - name: Apply the fork's patches, if it carries any
+        if: ${{ !inputs.skip_patches }}
         run: |
           for p in ja-monitor.patch iphone17-stage1.patch; do
             if [ -f "fork-files/$p" ]; then
