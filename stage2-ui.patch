@@ -1,0 +1,30 @@
+diff --git a/examples/ios/app/Sources/Chat/ItemViews.swift b/examples/ios/app/Sources/Chat/ItemViews.swift
+index e3417c5..5a2dbb8 100644
+--- a/examples/ios/app/Sources/Chat/ItemViews.swift
++++ b/examples/ios/app/Sources/Chat/ItemViews.swift
+@@ -2,7 +2,9 @@ import BmoeKit
+ import SwiftUI
+ 
+ /// One item of a conversation, by its kind. `answerAgain`: this is the last answer, which offers
+-/// Answer again.
++/// Answer again. The kind's view is type-erased: a bare switch would make the body a stack of
++/// nested conditional types, whose metadata the list rebuilds as rows arrive and change mid-turn;
++/// one erased type keeps the row's shape fixed. What each kind shows is unchanged.
+ struct ItemView: View {
+     let item: ConversationItem
+     let answerAgain: Bool
+@@ -10,10 +12,10 @@ struct ItemView: View {
+ 
+     var body: some View {
+         switch item.kind {
+-        case .user: UserMessageView(item: item, edit: edit)
+-        case .assistant: AssistantMessageView(item: item, answerAgain: answerAgain)
+-        case .notice: NoticeRow(item: item)
+-        case .other: EmptyView()
++        case .user: AnyView(UserMessageView(item: item, edit: edit))
++        case .assistant: AnyView(AssistantMessageView(item: item, answerAgain: answerAgain))
++        case .notice: AnyView(NoticeRow(item: item))
++        case .other: AnyView(EmptyView())
+         }
+     }
+ }
