@@ -4,6 +4,9 @@ name: Build iOS IPA (unsigned, v0.52.1)
 # Builds the BigMoeOnEdge iOS app from the v0.52.1 tag for a real device (arm64),
 # unsigned, with the increased-memory-limit entitlement embedded via ad-hoc signing.
 # Sideload the resulting .ipa with BariStore / SideStore (free Apple ID).
+#
+# The v0.52.1 tag is fetched directly from the upstream repository, so this works
+# even if the fork does not carry the tag.
 
 on:
   workflow_dispatch:
@@ -13,11 +16,14 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 180
     steps:
-      - name: Checkout v0.52.1 with submodules
+      - name: Checkout the fork (default branch)
         uses: actions/checkout@v7
-        with:
-          ref: v0.52.1
-          submodules: recursive
+
+      - name: Fetch v0.52.1 from upstream and check it out
+        run: |
+          git fetch https://github.com/Helldez/BigMoeOnEdge.git tag v0.52.1
+          git checkout v0.52.1
+          git submodule update --init --recursive
 
       - name: Configure (iphoneos, arm64, unsigned, memory entitlement on)
         run: |
