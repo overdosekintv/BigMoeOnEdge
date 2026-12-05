@@ -7,6 +7,10 @@ name: Build iOS IPA (unsigned, v0.52.1)
 #
 # The v0.52.1 tag is fetched directly from the upstream repository, so this works
 # even if the fork does not carry the tag.
+#
+# If the fork's default branch carries a ja-monitor.patch at its root (the Japanese
+# localization and the Monitor screen), it is applied to the tag tree before the
+# build; without one, the stock tag is built unchanged.
 
 on:
   workflow_dispatch:
@@ -23,7 +27,25 @@ jobs:
         run: |
           git fetch https://github.com/Helldez/BigMoeOnEdge.git tag v0.52.1
           git checkout v0.52.1
-          git submodule update --init --recursive
+
+      - name: Check out the fork's own files (for the patch)
+        uses: actions/checkout@v7
+        with:
+          path: fork-files
+
+      - name: Apply the fork's ja-monitor.patch, if it carries one
+        run: |
+          if [ -f fork-files/ja-monitor.patch ]; then
+            git apply --check fork-files/ja-monitor.patch
+            git apply fork-files/ja-monitor.patch
+            echo "applied fork-files/ja-monitor.patch"
+          else
+            echo "no ja-monitor.patch in the fork; building the stock tag"
+          fi
+          rm -rf fork-files
+
+      - name: Fetch the submodules
+        run: git submodule update --init --recursive
 
       - name: Configure (iphoneos, arm64, unsigned, memory entitlement on)
         run: |
