@@ -1,0 +1,61 @@
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+index f197b4d..da8b2ec 100644
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -1667,6 +1667,15 @@ bool Session::Impl::create_contexts(Opening & o) {
+                        first.cache_bytes >> 20, (was - first.cache_bytes) >> 20);
+         }
+     }
++    // [i17diag] The plan beside the room there actually is, before llama.cpp is asked: on a phone
++    // the gap between the two is where a load that looked fine on paper is later killed, and the
++    // retries below only speak when an ask was refused — a first ask that opens can still leave
++    // the session too close to the limit to survive generation.
++    log_printf(LogLevel::Info,
++               "[i17diag] context ask: planned device expert cache %zu MiB, graph %u tokens wide, "
++               "process headroom %llu MiB",
++               first.cache_bytes >> 20, first.width,
++               (unsigned long long) (pio::mem_available_bytes() >> 20));
+     const detail::ContextOpened opened = detail::open_with_fallbacks(
+         first, floors,
+         [&](const detail::ContextAsk & a) {
+@@ -4500,6 +4509,19 @@ struct Session::Impl::Turn {
+     bool decode(const std::function<void(const TokenMetrics &)> & on_token, IMetricsSink * sink) {
+         res.ok = true;
+         if (!begin_decode()) return false;
++        // [i17diag] Where generation starts from: the headroom and the cache as prefill left them.
++        // If the process dies in the first tokens, this line and the last heartbeat below are what
++        // separates a memory kill from a fault in the decode itself.
++        {
++            const IExpertSource::Stats ds = moe.enabled ? im.source.stats() : IExpertSource::Stats{};
++            log_printf(LogLevel::Info,
++                       "[i17diag] generation start: headroom %llu MiB, cache resident %llu MiB of "
++                       "%llu MiB budget, %d tokens wanted",
++                       (unsigned long long) (pio::mem_available_bytes() >> 20),
++                       (unsigned long long) (ds.cache_resident_bytes >> 20),
++                       (unsigned long long) (ds.cache_budget_bytes >> 20), n_predict);
++        }
++        int diag_last = 0; // [i17diag] n_gen at the last heartbeat line
+         // A knob trial in progress takes up where the last turn left it.
+         trial_guarded([&] { im.resume_trial(); });
+         while (n_gen < n_predict) {
+@@ -4520,6 +4542,20 @@ struct Session::Impl::Turn {
+             ++im.mtp_decodes;
+             if (!accept(s)) return false;
+             emit(s, on_token, sink);
++            // [i17diag] A heartbeat every 32 tokens: if the process is killed mid-generation, the
++            // last of these lines is the state it died in — headroom shrinking toward zero points
++            // at the memory limit, a steady headroom at something else.
++            if (n_gen - diag_last >= 32) {
++                diag_last = n_gen;
++                const IExpertSource::Stats ds = moe.enabled ? im.source.stats() : IExpertSource::Stats{};
++                log_printf(LogLevel::Info,
++                           "[i17diag] gen %d: headroom %llu MiB, cache resident %llu of %llu MiB, "
++                           "hits %lld/%lld, read %llu MiB, evictions %lld",
++                           n_gen, (unsigned long long) (pio::mem_available_bytes() >> 20),
++                           (unsigned long long) (ds.cache_resident_bytes >> 20),
++                           (unsigned long long) (ds.cache_budget_bytes >> 20), ds.cache_hits,
++                           ds.cache_lookups, (unsigned long long) (ds.read_bytes >> 20), ds.evictions);
++            }
+             brake_cache();
+             // dt:req.trial
+             if (im.trials.stage != im.stage_done) {
