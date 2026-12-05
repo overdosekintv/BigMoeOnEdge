@@ -8,9 +8,11 @@ name: Build iOS IPA (unsigned, v0.52.1)
 # The v0.52.1 tag is fetched directly from the upstream repository, so this works
 # even if the fork does not carry the tag.
 #
-# If the fork's default branch carries a ja-monitor.patch at its root (the Japanese
-# localization and the Monitor screen), it is applied to the tag tree before the
-# build; without one, the stock tag is built unchanged.
+# If the fork's default branch carries patch files at its root, they are applied
+# to the tag tree before the build, in this order: ja-monitor.patch (Japanese
+# localization and the Monitor screen), then iphone17-stage1.patch (iPhone 17
+# stability diagnostics). Missing files are skipped; without any, the stock tag
+# is built unchanged.
 
 on:
   workflow_dispatch:
@@ -33,15 +35,17 @@ jobs:
         with:
           path: fork-files
 
-      - name: Apply the fork's ja-monitor.patch, if it carries one
+      - name: Apply the fork's patches, if it carries any
         run: |
-          if [ -f fork-files/ja-monitor.patch ]; then
-            git apply --check fork-files/ja-monitor.patch
-            git apply fork-files/ja-monitor.patch
-            echo "applied fork-files/ja-monitor.patch"
-          else
-            echo "no ja-monitor.patch in the fork; building the stock tag"
-          fi
+          for p in ja-monitor.patch iphone17-stage1.patch; do
+            if [ -f "fork-files/$p" ]; then
+              git apply --check "fork-files/$p"
+              git apply "fork-files/$p"
+              echo "applied fork-files/$p"
+            else
+              echo "no $p in the fork; skipping"
+            fi
+          done
           rm -rf fork-files
 
       - name: Fetch the submodules
