@@ -1,0 +1,38 @@
+diff --git a/examples/ios/app/Sources/App/BigMoeOnEdgeApp.swift b/examples/ios/app/Sources/App/BigMoeOnEdgeApp.swift
+index 005dab8..bf9cfec 100644
+--- a/examples/ios/app/Sources/App/BigMoeOnEdgeApp.swift
++++ b/examples/ios/app/Sources/App/BigMoeOnEdgeApp.swift
+@@ -13,6 +13,7 @@ struct BigMoeOnEdgeApp: App {
+     @StateObject private var nav = Navigator()
+ 
+     init() {
++        redirectStandardStreamsToLogFile()
+         let engine = Engine()
+         _engine = StateObject(wrappedValue: engine)
+         _chat = StateObject(wrappedValue: ChatModel(engine: engine))
+@@ -31,6 +32,25 @@ struct BigMoeOnEdgeApp: App {
+     }
+ }
+ 
++/// Sends the process's standard streams to a file in Documents, from the first moment of the
++/// app's life. The Swift runtime writes a fatal error's message — the one that names the type
++/// whose metadata it could not build, in the crash under investigation — to standard error,
++/// and on a device with no console attached that message is otherwise lost: the .ips report
++/// keeps the stack but not the words. The engine's log goes to standard error too
++/// (core/src/log.cpp's sink is fprintf(stderr, …)), as does llama.cpp's, so the one file holds
++/// both. Mirrors platform::redirect_output (server/platform.cpp): both streams, append mode,
++/// line buffered, so a crash keeps the tail.
++private func redirectStandardStreamsToLogFile() {
++    let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
++    let path = documents.appendingPathComponent("bmoe-stderr.log").path
++    if freopen(path, "a", stdout) != nil {
++        setvbuf(stdout, nil, _IOLBF, 0)
++    }
++    if freopen(path, "a", stderr) != nil {
++        setvbuf(stderr, nil, _IOLBF, 0)
++    }
++}
++
+ /// What only the application delegate is told: the system woke the app for the download session.
+ final class AppDelegate: NSObject, UIApplicationDelegate {
+     @MainActor static var engine: Engine?
