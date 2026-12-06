@@ -1,0 +1,150 @@
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+index 3767813..2bb2613 100644
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -4604,6 +4604,26 @@ struct Session::Impl::Turn {
+                 log_printf(LogLevel::Info, "[opt-all-v2] beat gen %d: headroom %llu MiB, device cache waited %llu read-ahead %llu, %.1f s waited",
+                            n_gen, (unsigned long long) (pio::mem_available_bytes() >> 20), cf8.sync_experts,
+                            cf8.async_experts, cf8.sync_wait_s);
++                {
++                    // [opt-ioflow] what the last 8 tokens did, from the difference of two readings
++                    static CacheFlowCounters prev_fl;
++                    static std::chrono::steady_clock::time_point prev_t = std::chrono::steady_clock::now();
++                    const CacheFlowCounters fl = cache_flow_counters();
++                    const auto now_t = std::chrono::steady_clock::now();
++                    const double wall = std::chrono::duration<double>(now_t - prev_t).count();
++                    const double bs = fl.batch_s - prev_fl.batch_s, busy = fl.busy_s - prev_fl.busy_s;
++                    const double mib = (double) (fl.bytes - prev_fl.bytes) / 1048576.0;
++                    const unsigned long long nb = fl.batches - prev_fl.batches, ne = fl.experts - prev_fl.experts;
++                    log_printf(LogLevel::Info,
++                               "[opt-ioflow] gen %d: last window %.2f s; %llu batches (sync %llu), %llu reads, avg %.1f experts/batch; read %.0f MiB; disk busy %.2f s (%.0f%% of window); lane busy %.2f s (avg %.1f lanes while busy); %.0f MiB/s while busy; %.0f MiB/s over the window; sync waited behind earlier reads %.2f s; reads over 20 ms: %llu of %llu",
++                               n_gen, wall, nb, fl.sync_batches - prev_fl.sync_batches, fl.reads - prev_fl.reads,
++                               nb ? (double) ne / (double) nb : 0.0, mib, bs, wall > 0 ? 100.0 * bs / wall : 0.0, busy,
++                               bs > 0 ? busy / bs : 0.0, bs > 0 ? mib / bs : 0.0, wall > 0 ? mib / wall : 0.0,
++                               fl.sync_behind_s - prev_fl.sync_behind_s, fl.slow_reads - prev_fl.slow_reads,
++                               fl.reads - prev_fl.reads);
++                    prev_fl = fl;
++                    prev_t = now_t;
++                }
+             }
+             if (n_gen - diag_last >= 32) {
+                 diag_last = n_gen;
+diff --git a/core/src/moe/cache_fill.cpp b/core/src/moe/cache_fill.cpp
+index f3cbbb3..72e6f3a 100644
+--- a/core/src/moe/cache_fill.cpp
++++ b/core/src/moe/cache_fill.cpp
+@@ -22,6 +22,9 @@ namespace bmoe {
+ 
+ namespace {
+ std::atomic<unsigned long long> g_sync_experts{0}, g_async_experts{0}, g_bytes{0}, g_sync_wait_ns{0};
++// [opt-ioflow]
++std::atomic<unsigned long long> g_fl_batches{0}, g_fl_sync_batches{0}, g_fl_experts{0}, g_fl_bytes{0}, g_fl_slow{0},
++    g_fl_reads{0}, g_fl_batch_ns{0}, g_fl_busy_ns{0}, g_fl_behind_ns{0};
+ } // namespace
+ 
+ CacheFillCounters cache_fill_counters() {
+@@ -33,6 +36,20 @@ CacheFillCounters cache_fill_counters() {
+     return c;
+ }
+ 
++CacheFlowCounters cache_flow_counters() {
++    CacheFlowCounters c;
++    c.batches = g_fl_batches.load();
++    c.sync_batches = g_fl_sync_batches.load();
++    c.experts = g_fl_experts.load();
++    c.bytes = g_fl_bytes.load();
++    c.slow_reads = g_fl_slow.load();
++    c.reads = g_fl_reads.load();
++    c.batch_s = (double) g_fl_batch_ns.load() * 1e-9;
++    c.busy_s = (double) g_fl_busy_ns.load() * 1e-9;
++    c.sync_behind_s = (double) g_fl_behind_ns.load() * 1e-9;
++    return c;
++}
++
+ struct CacheFill::Impl {
+     GgufOffsets off;
+     std::vector<std::unique_ptr<FileReader>> readers;                       // one per shard
+@@ -49,6 +66,7 @@ struct CacheFill::Impl {
+     std::vector<std::pair<int, uint64_t>> where;
+     std::atomic<size_t> next{0};
+     bool batch_async = false; // the current batch was started in the background
++    std::chrono::steady_clock::time_point batch_t0; // [opt-ioflow] when the current batch started its reads
+     int async_delay_us = 0;   // debug: how long a background batch waits before it reads
+ 
+     void work(int lane) {
+@@ -68,8 +86,16 @@ struct CacheFill::Impl {
+             for (size_t i; (i = next.fetch_add(1)) < jobs.size();) {
+                 const llama_moe_cache_fill & f = jobs[i];
+                 const uint64_t size = f.w->nb[2];
+-                if (readers[where[i].first]->read(lane, f.dst, where[i].second + (uint64_t) f.expert * size, size) <
+-                    0) {
++                const auto r0 = std::chrono::steady_clock::now();
++                const long long rn = readers[where[i].first]->read(lane, f.dst, where[i].second + (uint64_t) f.expert * size, size);
++                {
++                    const auto rns = (unsigned long long) std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                         std::chrono::steady_clock::now() - r0).count();
++                    g_fl_busy_ns += rns;
++                    ++g_fl_reads;
++                    if (rns > 20000000ull) ++g_fl_slow;
++                }
++                if (rn < 0) {
+                     // a slot left half-written would compute garbage: there is no answer to give
+                     fprintf(stderr, "bmoe: cache fill: read failed for %s expert %d\n", ggml_get_name(f.w), f.expert);
+                     abort();
+@@ -77,6 +103,8 @@ struct CacheFill::Impl {
+             }
+             std::lock_guard<std::mutex> lk(m);
+             if (--active == 0) {
++                g_fl_batch_ns += (unsigned long long) std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                     std::chrono::steady_clock::now() - batch_t0).count();
+                 done_cv.notify_all();
+             }
+         }
+@@ -120,6 +148,18 @@ struct CacheFill::Impl {
+             }
+         } tally{f, n, async, t0};
+         wait_idle(); // the fills started before land first, in order
++        if (!async) {
++            g_fl_behind_ns += (unsigned long long) std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                  std::chrono::steady_clock::now() - t0).count();
++            ++g_fl_sync_batches;
++        }
++        if (n > 0) {
++            unsigned long long fb = 0;
++            for (size_t i = 0; i < n; ++i) fb += (unsigned long long) f[i].w->nb[2];
++            ++g_fl_batches;
++            g_fl_experts += n;
++            g_fl_bytes += fb;
++        }
+         if (n == 0) {
+             return;
+         }
+@@ -141,6 +181,7 @@ struct CacheFill::Impl {
+         {
+             std::lock_guard<std::mutex> lk(m);
+             next = 0;
++            batch_t0 = std::chrono::steady_clock::now();
+             batch_async = async;
+             active = (int) lanes.size();
+             ++gen;
+diff --git a/core/src/moe/cache_fill.h b/core/src/moe/cache_fill.h
+index 845dcc3..d26b28d 100644
+--- a/core/src/moe/cache_fill.h
++++ b/core/src/moe/cache_fill.h
+@@ -24,6 +24,16 @@ struct CacheFillCounters {
+ };
+ CacheFillCounters cache_fill_counters();
+ 
++// [opt-ioflow] Diagnostics only. Running totals of the fill batches: how many, how many experts and bytes,
++// the wall time from a batch's start to its last read ("batch_s", sync and read-ahead alike), the sum of
++// every lane's time inside a read ("busy_s"), the longest queue-to-start wait of a sync batch behind earlier
++// read-ahead ("sync_behind_s"), and the reads that took over 20 ms.
++struct CacheFlowCounters {
++    unsigned long long batches = 0, sync_batches = 0, experts = 0, bytes = 0, slow_reads = 0, reads = 0;
++    double batch_s = 0.0, busy_s = 0.0, sync_behind_s = 0.0;
++};
++CacheFlowCounters cache_flow_counters();
++
+ class CacheFill {
+ public:
+     // Opens the model's shards on `lanes` reader lanes and installs the fill on ctx. nullptr where the
