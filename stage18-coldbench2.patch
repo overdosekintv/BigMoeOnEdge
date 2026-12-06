@@ -15,7 +15,7 @@ index 0819d86..352d769 100644
 +    // blocks sit somewhere faster on the drive" (fast either way). Read-only except (c)'s own
 +    // temporary file, which is unlinked. Diagnostics only: nothing here changes a plan or a fill.
 +    {
-+        ScopedMapping sm(model_path.c_str());
++        ScopedMapping sm(model_path);
 +        if (sm.ok()) {
 +            const auto t0 = clock_t_::now();
 +            sm.warm(512ull << 20);
@@ -58,7 +58,7 @@ index 0819d86..352d769 100644
 +    }
 +#if !defined(_WIN32)
 +    {
-+        const std::string tmp = model_path + ".coldbench2.tmp";
++        const std::string tmp = std::string(model_path) + ".coldbench2.tmp";
 +        const uint64_t want = 512ull << 20;
 +        bool wrote = false;
 +        if (FILE * f = fopen(tmp.c_str(), "wb")) {
