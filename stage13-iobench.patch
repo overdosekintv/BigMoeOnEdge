@@ -1,0 +1,90 @@
+diff --git a/core/src/plan/storage_probe.cpp b/core/src/plan/storage_probe.cpp
+index 32fa73c..7fa0ae8 100644
+--- a/core/src/plan/storage_probe.cpp
++++ b/core/src/plan/storage_probe.cpp
+@@ -19,6 +19,7 @@
+ // a 512 KiB slice that is roughly 5.5 GiB read from the file in all. It runs only when asked.
+ 
+ #include "bmoe/probe.h"
++#include "bmoe/log.h"
+ 
+ #include "../io/file_reader.h"
+ 
+@@ -277,10 +278,77 @@ int requests_per_lane(uint64_t block, int lanes, uint64_t target_bytes, int floo
+     return (int) std::max<uint64_t>((uint64_t) floor_count, per);
+ }
+ 
++
++// [opt-iobench] Diagnostic only: prints, to the log, the rate this phone's storage gives for reads of a
++// given size on a given number of lanes, scattered over the model file ("rand") and walking forward
++// ("seq"). Nothing it measures reaches the plan; it reads the same file the model streams from.
++double opt_iobench_point(FileReader & rd, uint64_t block, int lanes, int per_lane, bool seq, uint64_t seed) {
++    const uint64_t fsize = rd.file_size();
++    if (fsize <= block * 8) return 0.0;
++    const uint64_t span = fsize - block;
++    const uint64_t granule = (uint64_t) rd.align();
++    std::vector<std::vector<char>> bufs((size_t) lanes);
++    for (auto & b : bufs) b.resize((size_t) block);
++    std::vector<long long> got((size_t) lanes, 0);
++    std::vector<std::thread> ths;
++    const auto t0 = clock_t_::now();
++    for (int l = 0; l < lanes; ++l) {
++        ths.emplace_back([&, l] {
++            uint64_t x = seed + (uint64_t) l * 0x9E3779B97F4A7C15ull;
++            uint64_t base = ((span / (uint64_t) lanes) * (uint64_t) l + (seed % 977) * block) % span;
++            long long total = 0;
++            for (int i = 0; i < per_lane; ++i) {
++                uint64_t off;
++                if (seq) {
++                    off = (base + (uint64_t) i * block) % span;
++                } else {
++                    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
++                    off = (x * 0x2545F4914F6CDD1Dull) % span;
++                }
++                off -= off % granule;
++                const long long n = rd.read(l, bufs[(size_t) l].data(), off, block);
++                if (n > 0) total += n;
++            }
++            got[(size_t) l] = total;
++        });
++    }
++    for (auto & t : ths) t.join();
++    const double secs = std::chrono::duration<double>(clock_t_::now() - t0).count();
++    long long bytes = 0;
++    for (long long g : got) bytes += g;
++    return secs > 0.0 ? (double) bytes / (1024.0 * 1024.0) / secs : 0.0;
++}
++
++void opt_iobench(const char * model_path) {
++    FileReader rd;
++    const uint64_t kMax = 4ull << 20;
++    if (!rd.open(model_path, 16, /*direct=*/true, (size_t) kMax)) {
++        log_printf(LogLevel::Info, "[opt-iobench] could not open the model file");
++        return;
++    }
++    log_printf(LogLevel::Info, "[opt-iobench] MiB/s by read size (rows) and lanes 1/2/4/8/16 (columns); rand = scattered, seq = forward");
++    const uint64_t sizes[] = {(uint64_t) 128 << 10, (uint64_t) 256 << 10, (uint64_t) 512 << 10, (uint64_t) 1 << 20, (uint64_t) 2 << 20, kMax};
++    const int lane_set[] = {1, 2, 4, 8, 16};
++    uint64_t seed = 0xABCDEF01ull;
++    for (int mode = 0; mode < 2; ++mode) {
++        for (uint64_t sz : sizes) {
++            double r[5] = {0, 0, 0, 0, 0};
++            for (int k = 0; k < 5; ++k) {
++                // about 96 MiB per lane-point at most, so one point lasts a fraction of a second
++                const int per_lane = (int) std::max<uint64_t>(8, std::min<uint64_t>(64, ((uint64_t) 96 << 20) / (sz * (uint64_t) lane_set[k])));
++                r[k] = opt_iobench_point(rd, sz, lane_set[k], per_lane, mode == 1, seed);
++                seed += 0x9E3779B9ull;
++            }
++            log_printf(LogLevel::Info, "[opt-iobench] %s %5llu KiB: %.0f %.0f %.0f %.0f %.0f", mode ? "seq " : "rand",
++                       (unsigned long long) (sz >> 10), r[0], r[1], r[2], r[3], r[4]);
++        }
++    }
++}
+ } // namespace
+ 
+ void probe_storage(HardwareProfile & hw, const char * model_path, uint64_t slice_bytes) {
+     if (!model_path || !*model_path) return;
++    opt_iobench(model_path);
+ 
+     const uint64_t slice = slice_bytes ? slice_bytes : (512u << 10);
+     const int per_lane = 40; // per point on the curve's shape: one short sample says enough
