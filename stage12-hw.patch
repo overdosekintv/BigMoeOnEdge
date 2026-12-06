@@ -1,0 +1,13 @@
+diff --git a/core/include/bmoe/config.h b/core/include/bmoe/config.h
+index fc47ef1..cb38958 100644
+--- a/core/include/bmoe/config.h
++++ b/core/include/bmoe/config.h
+@@ -398,7 +398,7 @@ struct MoeStreamConfig {
+     // output is unchanged — except under drop_cold_frac, where residency is an input to the
+     // routing policy and a correct guess un-drops an expert (same caveat as --prefetch, see
+     // docs/expert-dropping.md).
+-    bool predict_prefetch = false;
++    bool predict_prefetch = true; // opt-hw: on by default (the planner turns it off where nothing streams)
+ 
+     // How many predicted MISSES per layer the predictive prefetch may speculate. The rest of the
+     // prediction still works at any value: predicted experts already resident are retained

@@ -1,0 +1,17 @@
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+index 3767813..55f2380 100644
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -4601,9 +4601,10 @@ struct Session::Impl::Turn {
+             if (n_gen % 8 == 0 && n_gen != diag_beat) {
+                 diag_beat = n_gen;
+                 const CacheFillCounters cf8 = cache_fill_counters();
+-                log_printf(LogLevel::Info, "[opt-all-v2] beat gen %d: headroom %llu MiB, device cache waited %llu read-ahead %llu, %.1f s waited",
++                log_printf(LogLevel::Info, "[opt-all-v2] beat gen %d: headroom %llu MiB, device cache waited %llu read-ahead %llu, %.1f s waited, spec %s drafted %lld accepted %lld",
+                            n_gen, (unsigned long long) (pio::mem_available_bytes() >> 20), cf8.sync_experts,
+-                           cf8.async_experts, cf8.sync_wait_s);
++                           cf8.async_experts, cf8.sync_wait_s, im.cfg.spec.source_name(), (long long) im.mtp_drafted,
++                           (long long) im.mtp_accepted);
+             }
+             if (n_gen - diag_last >= 32) {
+                 diag_last = n_gen;

@@ -39,7 +39,7 @@ index 04a59d4..2d5683a 100644
          const uint64_t keep = (uint64_t) 3072 << 20; // 1 GiB for the context + 2 GiB left free
          const uint64_t grown_max = room_now > keep + first.cache_bytes ? room_now - keep : 0;
 -        const uint64_t cap = (uint64_t) first.cache_bytes + (uint64_t) first.cache_bytes / 2;
-+        const uint64_t cap = (uint64_t) first.cache_bytes; // opt-safe: no growth beyond the plan (opt-all-v2: 2.5x, v1: 1.5x)
++        const uint64_t cap = (room_now > ((uint64_t) 3584 << 20) + first.cache_bytes) ? (uint64_t) first.cache_bytes * 3 / 2 : (uint64_t) first.cache_bytes; // opt-all-in-one: grow up to 1.5x only when 3.5 GiB stays free
          const uint64_t want = std::min<uint64_t>(grown_max, cap);
          if (want > first.cache_bytes) {
              log_printf(LogLevel::Info, "[stage5-offload] device expert cache grown from %zu to %llu MiB (headroom %llu MiB)",
