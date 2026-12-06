@@ -1,0 +1,104 @@
+name: Build iOS IPA (unsigned, opt-offload-v1)
+
+# Manual run only: Actions tab -> "Build iOS IPA (unsigned, v0.52.1)" -> Run workflow.
+# Builds the BigMoeOnEdge iOS app from the v0.52.1 tag for a real device (arm64),
+# unsigned, with the increased-memory-limit entitlement embedded via ad-hoc signing.
+# Sideload the resulting .ipa with BariStore / SideStore (free Apple ID).
+#
+# The v0.52.1 tag is fetched directly from the upstream repository, so this works
+# even if the fork does not carry the tag.
+#
+# If the fork's default branch carries patch files at its root, they are applied
+# to the tag tree before the build, in this order: ja-monitor.patch (Japanese
+# localization and the Monitor screen), iphone17-stage1.patch (iPhone 17
+# stability diagnostics), then stage2-ui.patch and stage2b-ui.patch (chat
+# view structure fixes for the iOS 27 SwiftUI crash). Missing files are
+# skipped; without any, the stock tag is built unchanged.
+
+on:
+  push:
+    branches: [opt-offload-v1]
+  workflow_dispatch:
+    inputs:
+      skip_patches:
+        description: "Build the stock tag with no fork patches (for A/B diagnosis)"
+        type: boolean
+        default: false
+
+jobs:
+  build-ios:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - name: Checkout the fork (default branch)
+        uses: actions/checkout@v7
+
+      - name: Fetch v0.52.1 from upstream and check it out
+        run: |
+          git fetch https://github.com/Helldez/BigMoeOnEdge.git tag v0.52.1
+          git checkout v0.52.1
+
+      - name: Check out the fork's own files (for the patch)
+        uses: actions/checkout@v7
+        with:
+          path: fork-files
+
+      - name: Apply the fork's patches, if it carries any
+        if: ${{ !inputs.skip_patches }}
+        run: |
+          for p in ja-monitor.patch iphone17-stage1.patch stage2e-diag.patch stage2g-mdui.patch stage3-opt.patch stage5-offload.patch; do
+            if [ -f "fork-files/$p" ]; then
+              git apply --check "fork-files/$p"
+              git apply "fork-files/$p"
+              echo "applied fork-files/$p"
+            else
+              echo "no $p in the fork; skipping"
+            fi
+          done
+          rm -rf fork-files
+
+      - name: Fetch the submodules
+        run: git submodule update --init --recursive
+
+      - name: Configure (iphoneos, arm64, unsigned, memory entitlement on)
+        run: |
+          cmake -S . -B build-ios-device -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.4 \
+            -DBMOE_BACKEND_MODULES=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBMOE_BUILD_TESTS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DBMOE_IOS_BUNDLE_ID=io.bigmoeonedge.harness \
+            -DBMOE_IOS_APP_BUNDLE_ID=io.bigmoeonedge.app \
+            -DBMOE_IOS_MEMORY_ENTITLEMENTS=ON \
+            -DBMOE_IOS_EXTENDED_ADDRESSING=OFF \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+
+      - name: Build the app
+        run: cmake --build build-ios-device --config Release --target bmoe-app
+
+      - name: Package IPA (ad-hoc sign to embed the memory entitlement)
+        run: |
+          APP="$(find build-ios-device -maxdepth 4 -name 'BigMoeOnEdge.app' -type d | head -n 1)"
+          echo "app: $APP"
+          test -n "$APP"
+          codesign --force --sign - --timestamp=none \
+            --entitlements examples/ios/memory.entitlements "$APP"
+          codesign -d --entitlements - "$APP" || true
+          rm -rf Payload BigMoeOnEdge-0.52.1-opt-offload-v1.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry BigMoeOnEdge-0.52.1-opt-offload-v1.ipa Payload
+          ls -lh BigMoeOnEdge-0.52.1-opt-offload-v1.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: BigMoeOnEdge-0.52.1-opt-offload-v1-ipa
+          path: BigMoeOnEdge-0.52.1-opt-offload-v1.ipa
+          if-no-files-found: error

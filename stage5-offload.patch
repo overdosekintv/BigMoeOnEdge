@@ -1,0 +1,122 @@
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+index bb1606a..04a59d4 100644
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -1667,6 +1667,25 @@ bool Session::Impl::create_contexts(Opening & o) {
+                        first.cache_bytes >> 20, (was - first.cache_bytes) >> 20);
+         }
+     }
++    // [stage5-offload] The plan sizes the device cache before the context exists and leaves a lot of
++    // the process's room unused on a phone: the user's iPhone 17 log showed a 1.9 GiB cache and 3.4 GiB
++    // of headroom still free while generating. Where the room measured now allows, grow the cache by
++    // at most half again (never past 1.5x the plan), keeping 2 GiB of headroom free after the context
++    // (1 GiB is assumed for the context's own buffers; the log showed 0.65 GiB). A refused ask still
++    // gives the cache back a quarter at a time (open_with_fallbacks), so this can cost a retry, not the run.
++    if (device_cache_armed && first.cache_bytes > 0) {
++        const uint64_t room_now = (uint64_t) pio::mem_available_bytes();
++        const uint64_t keep = (uint64_t) 3072 << 20; // 1 GiB for the context + 2 GiB left free
++        const uint64_t grown_max = room_now > keep + first.cache_bytes ? room_now - keep : 0;
++        const uint64_t cap = (uint64_t) first.cache_bytes + (uint64_t) first.cache_bytes / 2;
++        const uint64_t want = std::min<uint64_t>(grown_max, cap);
++        if (want > first.cache_bytes) {
++            log_printf(LogLevel::Info, "[stage5-offload] device expert cache grown from %zu to %llu MiB (headroom %llu MiB)",
++                       first.cache_bytes >> 20, (unsigned long long) (want >> 20),
++                       (unsigned long long) (room_now >> 20));
++            first.cache_bytes = (size_t) want;
++        }
++    }
+     // [i17diag] The plan beside the room there actually is, before llama.cpp is asked: on a phone
+     // the gap between the two is where a load that looked fine on paper is later killed, and the
+     // retries below only speak when an ask was refused — a first ask that opens can still leave
+@@ -4526,6 +4545,7 @@ struct Session::Impl::Turn {
+                        (unsigned long long) (ds.cache_budget_bytes >> 20), n_predict);
+         }
+         int diag_last = 0; // [i17diag] n_gen at the last heartbeat line
++        uint64_t diag_min_headroom_mib = ~0ull; // [stage5-offload] lowest headroom seen this answer
+         // A knob trial in progress takes up where the last turn left it.
+         trial_guarded([&] { im.resume_trial(); });
+         while (n_gen < n_predict) {
+@@ -4552,6 +4572,16 @@ struct Session::Impl::Turn {
+             if (n_gen - diag_last >= 32) {
+                 diag_last = n_gen;
+                 const IExpertSource::Stats ds = moe.enabled ? im.source.stats() : IExpertSource::Stats{};
++                {
++                    const uint64_t now_mib = (uint64_t) (pio::mem_available_bytes() >> 20);
++                    if (now_mib < diag_min_headroom_mib) diag_min_headroom_mib = now_mib;
++                    const CacheFillCounters cf = cache_fill_counters();
++                    log_printf(LogLevel::Info,
++                               "[stage5-offload] gen %d: lowest headroom %llu MiB; device cache reads: %llu experts "
++                               "waited on, %llu read ahead, %llu MiB total, %.2f s waited",
++                               n_gen, (unsigned long long) diag_min_headroom_mib, cf.sync_experts, cf.async_experts,
++                               (unsigned long long) (cf.bytes >> 20), cf.sync_wait_s);
++                }
+                 log_printf(LogLevel::Info,
+                            "[i17diag] gen %d: headroom %llu MiB, cache resident %llu of %llu MiB, "
+                            "hits %lld/%lld, read %llu MiB, evictions %lld",
+diff --git a/core/src/moe/cache_fill.cpp b/core/src/moe/cache_fill.cpp
+index 61a48e8..f3cbbb3 100644
+--- a/core/src/moe/cache_fill.cpp
++++ b/core/src/moe/cache_fill.cpp
+@@ -20,6 +20,19 @@
+ 
+ namespace bmoe {
+ 
++namespace {
++std::atomic<unsigned long long> g_sync_experts{0}, g_async_experts{0}, g_bytes{0}, g_sync_wait_ns{0};
++} // namespace
++
++CacheFillCounters cache_fill_counters() {
++    CacheFillCounters c;
++    c.sync_experts = g_sync_experts.load();
++    c.async_experts = g_async_experts.load();
++    c.bytes = g_bytes.load();
++    c.sync_wait_s = (double) g_sync_wait_ns.load() * 1e-9;
++    return c;
++}
++
+ struct CacheFill::Impl {
+     GgufOffsets off;
+     std::vector<std::unique_ptr<FileReader>> readers;                       // one per shard
+@@ -90,6 +103,22 @@ struct CacheFill::Impl {
+     }
+ 
+     void run(const llama_moe_cache_fill * f, size_t n, bool async) {
++        const auto t0 = std::chrono::steady_clock::now();
++        struct Tally { // [stage5-offload] diagnostics only
++            const llama_moe_cache_fill * f; size_t n; bool async; std::chrono::steady_clock::time_point t0;
++            ~Tally() {
++                unsigned long long b = 0;
++                for (size_t i = 0; i < n; ++i) b += (unsigned long long) f[i].w->nb[2];
++                g_bytes += b;
++                if (async) {
++                    g_async_experts += n;
++                } else {
++                    g_sync_experts += n;
++                    g_sync_wait_ns += (unsigned long long) std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                          std::chrono::steady_clock::now() - t0).count();
++                }
++            }
++        } tally{f, n, async, t0};
+         wait_idle(); // the fills started before land first, in order
+         if (n == 0) {
+             return;
+diff --git a/core/src/moe/cache_fill.h b/core/src/moe/cache_fill.h
+index 62c8eef..845dcc3 100644
+--- a/core/src/moe/cache_fill.h
++++ b/core/src/moe/cache_fill.h
+@@ -15,6 +15,15 @@ struct llama_context;
+ 
+ namespace bmoe {
+ 
++// [stage5-offload] Running totals of what the device cache's fills read from the file, since the
++// process started: experts read while the graph waited (sync) or in the background (read-ahead),
++// their bytes, and seconds the graph spent inside a synchronous fill. Diagnostics only.
++struct CacheFillCounters {
++    unsigned long long sync_experts = 0, async_experts = 0, bytes = 0;
++    double sync_wait_s = 0.0;
++};
++CacheFillCounters cache_fill_counters();
++
+ class CacheFill {
+ public:
+     // Opens the model's shards on `lanes` reader lanes and installs the fill on ctx. nullptr where the
