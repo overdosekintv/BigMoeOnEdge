@@ -1,4 +1,4 @@
-name: Build iOS IPA (unsigned, opt-all-v2)
+name: Build iOS IPA (unsigned, opt-all-v3)
 
 # Manual run only: Actions tab -> "Build iOS IPA (unsigned, v0.52.1)" -> Run workflow.
 # Builds the BigMoeOnEdge iOS app from the v0.52.1 tag for a real device (arm64),
@@ -17,7 +17,7 @@ name: Build iOS IPA (unsigned, opt-all-v2)
 
 on:
   push:
-    branches: [opt-all-v2]
+    branches: [opt-all-v3]
   workflow_dispatch:
     inputs:
       skip_patches:
@@ -55,10 +55,20 @@ jobs:
               echo "no $p in the fork; skipping"
             fi
           done
+          mkdir -p fork-files-sub && cp fork-files/sub-*.patch fork-files-sub/ 2>/dev/null || true
           rm -rf fork-files
 
       - name: Fetch the submodules
         run: git submodule update --init --recursive
+
+      - name: Apply the fork's patch to the llama.cpp submodule, if any
+        if: ${{ !inputs.skip_patches }}
+        run: |
+          if [ -f fork-files-sub/sub-halflife.patch ]; then
+            git -C third_party/llama.cpp apply --check ../../fork-files-sub/sub-halflife.patch
+            git -C third_party/llama.cpp apply ../../fork-files-sub/sub-halflife.patch
+            echo "applied sub-halflife.patch"
+          fi
 
       - name: Configure (iphoneos, arm64, unsigned, memory entitlement on)
         run: |
@@ -90,15 +100,15 @@ jobs:
           codesign --force --sign - --timestamp=none \
             --entitlements examples/ios/memory.entitlements "$APP"
           codesign -d --entitlements - "$APP" || true
-          rm -rf Payload BigMoeOnEdge-0.52.1-opt-all-v2.ipa
+          rm -rf Payload BigMoeOnEdge-0.52.1-opt-all-v3.ipa
           mkdir Payload
           cp -R "$APP" Payload/
-          zip -qry BigMoeOnEdge-0.52.1-opt-all-v2.ipa Payload
-          ls -lh BigMoeOnEdge-0.52.1-opt-all-v2.ipa
+          zip -qry BigMoeOnEdge-0.52.1-opt-all-v3.ipa Payload
+          ls -lh BigMoeOnEdge-0.52.1-opt-all-v3.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: BigMoeOnEdge-0.52.1-opt-all-v2-ipa
-          path: BigMoeOnEdge-0.52.1-opt-all-v2.ipa
+          name: BigMoeOnEdge-0.52.1-opt-all-v3-ipa
+          path: BigMoeOnEdge-0.52.1-opt-all-v3.ipa
           if-no-files-found: error
