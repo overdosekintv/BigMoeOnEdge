@@ -1,0 +1,22 @@
+diff --git a/core/include/bmoe/config.h b/core/include/bmoe/config.h
+index fc47ef1..fd4665c 100644
+--- a/core/include/bmoe/config.h
++++ b/core/include/bmoe/config.h
+@@ -539,7 +539,7 @@ struct SpecConfig {
+     // sets both the ceiling on tokens-per-decode and the width of the read-set widening above.
+     // Past the source's acceptance horizon the extra drafts are rejected and paid for anyway, which
+     // is why the useful range is small; 3 is upstream's default for a single trained head.
+-    int draft_max = 3;
++    int draft_max = 2; // opt-spec: default draft width
+     // The narrowest ubatch a draft context is reserved at: it computes 1 + draft_max positions
+     // at decode, a prompt chunk in pieces this wide at prefill (Session::open, and the placement
+     // probe that fits it beside the target).
+@@ -558,7 +558,7 @@ struct SpecConfig {
+     // 0 by default — it is the width the host measurement was taken at, and the useful value is a
+     // property of the device's balance between drafting cost and acceptance, so it is a knob to
+     // measure rather than a constant to guess.
+-    float draft_p_min = 0.0f;
++    float draft_p_min = 0.0f; // opt-spec: default confidence floor
+ 
+     // N-gram only. Shortest suffix match that is allowed to draft. This is the whole economics of
+     // the n-gram source: below it the step drafts NOTHING and costs exactly a plain decode, so the
