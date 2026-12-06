@@ -1,4 +1,4 @@
-name: Build iOS IPA (unsigned, opt-safe-v3)
+name: Build iOS IPA (unsigned, opt-hitlog-v1)
 
 # Manual run only: Actions tab -> "Build iOS IPA (unsigned, v0.52.1)" -> Run workflow.
 # Builds the BigMoeOnEdge iOS app from the v0.52.1 tag for a real device (arm64),
@@ -17,7 +17,7 @@ name: Build iOS IPA (unsigned, opt-safe-v3)
 
 on:
   push:
-    branches: [opt-safe-v3]
+    branches: [opt-hitlog-v1]
   workflow_dispatch:
     inputs:
       skip_patches:
@@ -55,10 +55,17 @@ jobs:
               echo "no $p in the fork; skipping"
             fi
           done
+          cp fork-files/stage15-hitlog-llama.patch /tmp/stage15-hitlog-llama.patch
           rm -rf fork-files
 
       - name: Fetch the submodules
         run: git submodule update --init --recursive
+        # [opt-hitlog] a log-only change to the pinned llama.cpp
+      - name: Patch the llama.cpp submodule (log only)
+        run: |
+          git -C third_party/llama.cpp apply --check /tmp/stage15-hitlog-llama.patch
+          git -C third_party/llama.cpp apply /tmp/stage15-hitlog-llama.patch
+          git -C third_party/llama.cpp diff --stat
 
       - name: Configure (iphoneos, arm64, unsigned, memory entitlement on)
         run: |
@@ -90,15 +97,15 @@ jobs:
           codesign --force --sign - --timestamp=none \
             --entitlements examples/ios/memory.entitlements "$APP"
           codesign -d --entitlements - "$APP" || true
-          rm -rf Payload BigMoeOnEdge-0.52.1-opt-safe-v3.ipa
+          rm -rf Payload BigMoeOnEdge-0.52.1-opt-hitlog-v1.ipa
           mkdir Payload
           cp -R "$APP" Payload/
-          zip -qry BigMoeOnEdge-0.52.1-opt-safe-v3.ipa Payload
-          ls -lh BigMoeOnEdge-0.52.1-opt-safe-v3.ipa
+          zip -qry BigMoeOnEdge-0.52.1-opt-hitlog-v1.ipa Payload
+          ls -lh BigMoeOnEdge-0.52.1-opt-hitlog-v1.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: BigMoeOnEdge-0.52.1-opt-safe-v3-ipa
-          path: BigMoeOnEdge-0.52.1-opt-safe-v3.ipa
+          name: BigMoeOnEdge-0.52.1-opt-hitlog-v1-ipa
+          path: BigMoeOnEdge-0.52.1-opt-hitlog-v1.ipa
           if-no-files-found: error

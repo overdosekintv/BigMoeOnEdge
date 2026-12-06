@@ -1,0 +1,16 @@
+--- a/src/llama-moe-cache.cpp	2026-12-06 23:03:52.657022671 +0900
++++ b/src/llama-moe-cache.cpp	2026-12-06 23:03:52.657022671 +0900
+@@ -1706,6 +1706,13 @@
+             t_sync      += std::chrono::duration<double, std::milli>(tc2 - tc1).count();
+             t_host      += std::chrono::duration<double, std::milli>(tc3 - tc2).count();
+             n_copy++;
++            // [opt-hitlog] Diagnostics only: every 320 layer callbacks (about 8 decoded tokens of a 40-layer model) print
++            // the running totals of the cache: hits, misses, hit rate, bytes uploaded, and how many predicted experts
++            // were prefetched and how many of them their layer then selected. Nothing here touches the cache.
++            if (n_copy % 320 == 0) {
++                LLAMA_LOG_INFO("[opt-hitlog] running totals at layer callback %zu:\n", n_copy);
++                log_stats();
++            }
+         }
+         return true;
+     }
