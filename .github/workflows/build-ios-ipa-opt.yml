@@ -43,6 +43,9 @@ jobs:
         with:
           path: fork-files
 
+      - name: Fetch the submodules
+        run: git submodule update --init --recursive
+
       - name: Apply the fork's patches, if it carries any
         if: ${{ !inputs.skip_patches }}
         run: |
@@ -56,9 +59,6 @@ jobs:
             fi
           done
           rm -rf fork-files
-
-      - name: Fetch the submodules
-        run: git submodule update --init --recursive
 
       - name: Configure (iphoneos, arm64, unsigned, memory entitlement on)
         run: |
