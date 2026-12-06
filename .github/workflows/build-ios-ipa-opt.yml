@@ -1,4 +1,4 @@
-name: Build iOS IPA (unsigned, opt-all-v1)
+name: Build iOS IPA (unsigned, opt-v1-rebuild)
 
 # Manual run only: Actions tab -> "Build iOS IPA (unsigned, v0.52.1)" -> Run workflow.
 # Builds the BigMoeOnEdge iOS app from the v0.52.1 tag for a real device (arm64),
@@ -17,7 +17,7 @@ name: Build iOS IPA (unsigned, opt-all-v1)
 
 on:
   push:
-    branches: [opt-all-v1]
+    branches: [opt-v1-rebuild]
   workflow_dispatch:
     inputs:
       skip_patches:
@@ -90,15 +90,15 @@ jobs:
           codesign --force --sign - --timestamp=none \
             --entitlements examples/ios/memory.entitlements "$APP"
           codesign -d --entitlements - "$APP" || true
-          rm -rf Payload BigMoeOnEdge-0.52.1-opt-all-v1.ipa
+          rm -rf Payload BigMoeOnEdge-0.52.1-opt-v1-rebuild.ipa
           mkdir Payload
           cp -R "$APP" Payload/
-          zip -qry BigMoeOnEdge-0.52.1-opt-all-v1.ipa Payload
-          ls -lh BigMoeOnEdge-0.52.1-opt-all-v1.ipa
+          zip -qry BigMoeOnEdge-0.52.1-opt-v1-rebuild.ipa Payload
+          ls -lh BigMoeOnEdge-0.52.1-opt-v1-rebuild.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: BigMoeOnEdge-0.52.1-opt-all-v1-ipa
-          path: BigMoeOnEdge-0.52.1-opt-all-v1.ipa
+          name: BigMoeOnEdge-0.52.1-opt-v1-rebuild-ipa
+          path: BigMoeOnEdge-0.52.1-opt-v1-rebuild.ipa
           if-no-files-found: error
