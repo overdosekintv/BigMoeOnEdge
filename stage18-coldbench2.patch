@@ -1,0 +1,93 @@
+diff --git a/core/src/plan/storage_probe.cpp b/core/src/plan/storage_probe.cpp
+index 0819d86..352d769 100644
+--- a/core/src/plan/storage_probe.cpp
++++ b/core/src/plan/storage_probe.cpp
+@@ -412,6 +412,88 @@ void probe_storage(HardwareProfile & hw, const char * model_path, uint64_t slice
+                     warm);
+         }
+     }
++
++    // [opt-coldbench2] Speed-test shapes: does reading the way a benchmark app reads find speed the
++    // engine's own pattern does not? (a) the model through its mapping - page faults instead of
++    // pread; (b) big blocks at deep queues, uncached then buffered; (c) a 512 MiB file written a
++    // moment ago and read straight back, buffered then uncached - the exact shape of a speed-test
++    // run, which separates "the page cache served it" (fast only buffered) from "freshly written
++    // blocks sit somewhere faster on the drive" (fast either way). Read-only except (c)'s own
++    // temporary file, which is unlinked. Diagnostics only: nothing here changes a plan or a fill.
++    {
++        ScopedMapping sm(model_path.c_str());
++        if (sm.ok()) {
++            const auto t0 = clock_t_::now();
++            sm.warm(512ull << 20);
++            const double pagein_s = std::chrono::duration<double>(clock_t_::now() - t0).count();
++            if (pagein_s > 0.0) {
++                fprintf(stderr, "bmoe: [opt-coldbench2] mapped page-in, first 512 MiB (some pages may already be cached from this probe): %7.1f MiB/s\n",
++                        512.0 / pagein_s);
++            }
++        }
++    }
++    {
++        const uint64_t big_seed = 0xB16B00B5ull;
++        const uint64_t big_step = 0x9E3779B9ull;
++        const uint64_t big_sizes[2] = {8ull << 20, 16ull << 20};
++        const int big_lanes[2] = {8, 16};
++        FileReader rd16;
++        if (rd16.open(model_path, 16, /*direct=*/true, (size_t) (16ull << 20))) {
++            uint64_t bs = big_seed;
++            for (uint64_t sz : big_sizes) {
++                for (int ln : big_lanes) {
++                    const double r = timed_read(rd16, sz, ln, sz >= (16ull << 20) ? 2 : 4, bs, Pattern::Spread);
++                    fprintf(stderr, "bmoe: [opt-coldbench2] uncached %3llu MiB x%2d lanes: %7.1f MiB/s\n",
++                            (unsigned long long) (sz >> 20), ln, r);
++                    bs += big_step;
++                }
++            }
++        }
++        FileReader brd16;
++        if (brd16.open(model_path, 16, /*direct=*/false, (size_t) (16ull << 20))) {
++            uint64_t bs = big_seed;
++            for (uint64_t sz : big_sizes) {
++                for (int ln : big_lanes) {
++                    const double r = timed_read(brd16, sz, ln, sz >= (16ull << 20) ? 2 : 4, bs, Pattern::Spread);
++                    fprintf(stderr, "bmoe: [opt-coldbench2] buffered %3llu MiB x%2d lanes: %7.1f MiB/s\n",
++                            (unsigned long long) (sz >> 20), ln, r);
++                    bs += big_step;
++                }
++            }
++        }
++    }
++#if !defined(_WIN32)
++    {
++        const std::string tmp = model_path + ".coldbench2.tmp";
++        const uint64_t want = 512ull << 20;
++        bool wrote = false;
++        if (FILE * f = fopen(tmp.c_str(), "wb")) {
++            std::vector<char> w((size_t) (4ull << 20), 0x5A);
++            for (uint64_t o = 0; o < want && !ferror(f); o += w.size())
++                fwrite(w.data(), 1, w.size(), f);
++            fflush(f);
++            fsync(fileno(f));
++            fclose(f);
++            struct stat st;
++            wrote = stat(tmp.c_str(), &st) == 0 && (uint64_t) st.st_size == (uint64_t) want;
++        }
++        if (wrote) {
++            FileReader fr;
++            if (fr.open(tmp, 4, /*direct=*/false, (size_t) (4ull << 20))) {
++                const double r = timed_read(fr, 4ull << 20, 4, 8, 0xFE55E1E5ull, Pattern::Spread);
++                fprintf(stderr, "bmoe: [opt-coldbench2] fresh 512 MiB, buffered read-back: %7.1f MiB/s (a speed-test's shape)\n", r);
++            }
++            FileReader fu;
++            if (fu.open(tmp, 4, /*direct=*/true, (size_t) (4ull << 20))) {
++                const double r = timed_read(fu, 4ull << 20, 4, 8, 0xFE55E1E5ull, Pattern::Spread);
++                fprintf(stderr, "bmoe: [opt-coldbench2] fresh 512 MiB, uncached read-back: %7.1f MiB/s (freshly written blocks, straight from the drive)\n", r);
++            }
++        } else {
++            fprintf(stderr, "bmoe: [opt-coldbench2] fresh-file test skipped: 512 MiB could not be written next to the model\n");
++        }
++        unlink(tmp.c_str());
++    }
++#endif
+ }
+ 
+ } // namespace bmoe
