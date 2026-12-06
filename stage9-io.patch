@@ -1,0 +1,35 @@
+diff --git a/core/include/bmoe/config.h b/core/include/bmoe/config.h
+index fc47ef1..24a26bb 100644
+--- a/core/include/bmoe/config.h
++++ b/core/include/bmoe/config.h
+@@ -674,7 +674,7 @@ struct PrefillDeviceConfig {
+     // computes, and each loader both reads and repacks (a K-quant repack is CPU-heavy), while decode
+     // wants few lanes. Measured on a Q4_K_M: 4 loaders left the device waiting 10.3 s of a 15.1 s
+     // prefill, 8 left it 5.0 of 10.0.
+-    int load_threads = 8;
++    int load_threads = 16; // opt-io-max: 16 parallel prefill loaders (the code limit; was 8)
+     static constexpr int load_threads_max = 16;
+ 
+     // TEST ONLY: sleep this long before the first upload of each layer in the arena. On a tiny
+diff --git a/core/src/plan/planner.cpp b/core/src/plan/planner.cpp
+index 9f4d7b0..215216a 100644
+--- a/core/src/plan/planner.cpp
++++ b/core/src/plan/planner.cpp
+@@ -3953,7 +3953,7 @@ void choose_io_lanes(Planning & s) {
+     // dt:plan.io-lanes
+     if (want > 0) {
+         const int lanes = std::min<int>((int) want, MoeStreamConfig::io_threads_max);
+-        moe.io_threads = std::max(1, lanes);
++        moe.io_threads = std::max(lanes, 8); // opt-io-v3: 8 parallel reads (the measured best was lanes)
+         s.note("io-threads", u64s((uint64_t) moe.io_threads), Source::Measured,
+                u64s((uint64_t) moe.io_threads) + " parallel reads: the fastest rate this storage gave.",
+                "the highest measured rate for this model's " + u64s(s.model.expert_slice_bytes >> 10) +
+@@ -4848,7 +4848,7 @@ Plan shared_device_cache(Plan p,
+         }
+     }
+     // a lane count or read-ahead the caller typed is a pin this rule keeps
+-    if (!req.is_pinned("device-cache-fill-lanes")) c.moe.device_cache_fill_lanes = (int) lanes;
++    if (!req.is_pinned("device-cache-fill-lanes")) c.moe.device_cache_fill_lanes = std::max((int) lanes, 8); // opt-io-v3
+     if (!req.is_pinned("device-cache-read-ahead"))
+         c.moe.device_cache_read_ahead = (int) m.n_expert_used; // the router's own top-k, one layer ahead
+     // served, and timed as it serves; a size given by hand is not the plan's, so its rate is not recorded as one
