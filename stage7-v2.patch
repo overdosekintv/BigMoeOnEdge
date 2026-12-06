@@ -48,7 +48,7 @@ index 04a59d4..2d5683a 100644
          }
          int diag_last = 0; // [i17diag] n_gen at the last heartbeat line
 +        int diag_beat = -1;
-+        diag_install_crash_handlers();
++        // opt-safe-v3: crash handlers not installed
          uint64_t diag_min_headroom_mib = ~0ull; // [stage5-offload] lowest headroom seen this answer
          // A knob trial in progress takes up where the last turn left it.
          trial_guarded([&] { im.resume_trial(); });
