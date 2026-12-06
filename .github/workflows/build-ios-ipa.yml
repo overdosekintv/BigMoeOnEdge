@@ -44,7 +44,7 @@ jobs:
       - name: Apply the fork's patches, if it carries any
         if: ${{ !inputs.skip_patches }}
         run: |
-          for p in ja-monitor.patch iphone17-stage1.patch stage2-ui.patch stage2b-ui.patch stage2c-ui.patch stage2d-ui.patch stage2e-diag.patch stage2g-mdui.patch; do
+          for p in ja-monitor.patch iphone17-stage1.patch stage2e-diag.patch stage2g-mdui.patch stage3-opt.patch; do
             if [ -f "fork-files/$p" ]; then
               git apply --check "fork-files/$p"
               git apply "fork-files/$p"
