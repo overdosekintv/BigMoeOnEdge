@@ -1,0 +1,185 @@
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+index 3767813..bdc012d 100644
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -3540,6 +3540,7 @@ struct Session::Impl::Turn {
+     long long prev_ra_issue_ns = 0, prev_ra_wd_ns = 0;
+     clock_t_::time_point loop_mark;
+     double loop_overhead_s = 0.0;
++    double parse_s = 0.0; // [opt-breakdown] re-parsing the generated text for display, diagnostics only
+     llama_pos n_past = 0;
+     std::vector<llama_token> mtp_ctx;
+     std::vector<llama_token> verify_toks; // [confirmed token, drafts...] for the verify batch
+@@ -4451,7 +4452,9 @@ struct Session::Impl::Turn {
+                 // Only the answer is searched (AnswerStart): the parse that splits the reasoning off says
+                 // where it begins, and is asked until it has begun.
+                 if (!answer_start.open) {
++                    const auto tp0 = clock_t_::now(); // [opt-breakdown]
+                     const ShownView sv = shown_view(gen_in, /*partial*/ true);
++                    parse_s += secs(tp0, clock_t_::now()); // [opt-breakdown]
+                     answer_start.note(gen, !sv.content.empty() || sv.tool_calls.empty() ? sv.content : gen);
+                 }
+                 const size_t floor = answer_start.from;
+@@ -4489,7 +4492,9 @@ struct Session::Impl::Turn {
+             // Only when someone will read it: the parser cannot resume, so this re-parses everything
+             // generated so far on every token, and off the chat path it is a full copy of the same.
+             if (req.render_text) {
++                const auto tp0 = clock_t_::now(); // [opt-breakdown]
+                 ShownView sv = shown_view(shown == gen.size() ? gen_in : gen_in.substr(0, shown), /*partial*/ true);
++                parse_s += secs(tp0, clock_t_::now()); // [opt-breakdown]
+                 m.text = std::move(sv.content);
+                 m.reasoning = std::move(sv.reasoning);
+                 m.tool_calls = std::move(sv.tool_calls);
+@@ -4570,6 +4575,9 @@ struct Session::Impl::Turn {
+                        (unsigned long long) (ds.cache_budget_bytes >> 20), n_predict);
+         }
+         int diag_last = 0; // [i17diag] n_gen at the last heartbeat line
++        // [opt-breakdown] cursors for the per-beat deltas of the breakdown line below
++        int diag_bd_last = 0;
++        double diag_bd_parse_s = 0.0, diag_bd_overhead_s = 0.0, diag_bd_batch_wait_s = 0.0;
+         int diag_beat = -1;
+         // opt-safe-v3: crash handlers not installed
+         uint64_t diag_min_headroom_mib = ~0ull; // [stage5-offload] lowest headroom seen this answer
+@@ -4625,6 +4633,24 @@ struct Session::Impl::Turn {
+                            (unsigned long long) (ds.cache_resident_bytes >> 20),
+                            (unsigned long long) (ds.cache_budget_bytes >> 20), ds.cache_hits,
+                            ds.cache_lookups, (unsigned long long) (ds.read_bytes >> 20), ds.evictions);
++                {
++                    // [opt-breakdown] The per-token costs the other lines do not split: re-parsing the
++                    // answer for display, everything between two decodes, and a fill batch waiting
++                    // behind the previous one. Deltas since the last line, per token.
++                    const double dtok = (double) (n_gen - diag_bd_last);
++                    const double d_parse = parse_s - diag_bd_parse_s;
++                    const double d_over = loop_overhead_s - diag_bd_overhead_s;
++                    const double d_bw = cache_fill_counters().batch_wait_s - diag_bd_batch_wait_s;
++                    diag_bd_last = n_gen;
++                    diag_bd_parse_s = parse_s;
++                    diag_bd_overhead_s = loop_overhead_s;
++                    diag_bd_batch_wait_s = cache_fill_counters().batch_wait_s;
++                    log_printf(LogLevel::Info,
++                               "[opt-breakdown] gen %d: per token since last: parse %.2f ms, between %.2f ms, "
++                               "fill-batch wait %.2f ms; totals: parse %.1f s, between %.1f s",
++                               n_gen, d_parse * 1000.0 / dtok, d_over * 1000.0 / dtok,
++                               d_bw * 1000.0 / dtok, parse_s, loop_overhead_s);
++                }
+             }
+             brake_cache();
+             // dt:req.trial
+diff --git a/core/src/io/platform_io.cpp b/core/src/io/platform_io.cpp
+index 5194a9c..50a9ee3 100644
+--- a/core/src/io/platform_io.cpp
++++ b/core/src/io/platform_io.cpp
+@@ -60,7 +60,16 @@
+ #if defined(__APPLE__)
+ #include <TargetConditionals.h>
+ #include <pthread/qos.h>   // [opt-io2] pthread_set_qos_class_self_np; see raise_io_priority
++#if __has_include(<sys/iopolicy.h>)
+ #include <sys/iopolicy.h>  // [opt-io2] setiopolicy_np; see raise_io_priority
++#else
++// [opt-io2] The iPhoneOS SDK hides sys/iopolicy.h, but setiopolicy_np is in libSystem there too:
++// declare it and its constants by hand. Values from XNU's bsd/sys/iopolicy.h.
++extern "C" int setiopolicy_np(int iop_type, int scope, int policy);
++#define IOPOL_TYPE_DISK 1
++#define IOPOL_SCOPE_THREAD 2
++#define IOPOL_IMPORTANT 1
++#endif
+ #include <mach-o/dyld.h> // this executable's own path; see run_self
+ #include <mach/mach.h>
+ #include <mach/vm_purgable.h> // discardable cache spans; see vm_offer
+diff --git a/core/src/moe/cache_fill.cpp b/core/src/moe/cache_fill.cpp
+index 1f549a0..ad3a191 100644
+--- a/core/src/moe/cache_fill.cpp
++++ b/core/src/moe/cache_fill.cpp
+@@ -22,7 +22,7 @@
+ namespace bmoe {
+ 
+ namespace {
+-std::atomic<unsigned long long> g_sync_experts{0}, g_async_experts{0}, g_bytes{0}, g_sync_wait_ns{0};
++std::atomic<unsigned long long> g_sync_experts{0}, g_async_experts{0}, g_bytes{0}, g_sync_wait_ns{0}, g_batch_wait_ns{0}; // [opt-breakdown] g_batch_wait_ns added
+ } // namespace
+ 
+ CacheFillCounters cache_fill_counters() {
+@@ -31,6 +31,7 @@ CacheFillCounters cache_fill_counters() {
+     c.async_experts = g_async_experts.load();
+     c.bytes = g_bytes.load();
+     c.sync_wait_s = (double) g_sync_wait_ns.load() * 1e-9;
++    c.batch_wait_s = (double) g_batch_wait_ns.load() * 1e-9; // [opt-breakdown]
+     return c;
+ }
+ 
+@@ -121,7 +122,14 @@ struct CacheFill::Impl {
+                 }
+             }
+         } tally{f, n, async, t0};
+-        wait_idle(); // the fills started before land first, in order
++        {
++            // [opt-breakdown] How long this batch waits behind the one in flight, counted apart from
++            // the sync tally above: serialization between batches, not reading.
++            const auto tw = std::chrono::steady_clock::now();
++            wait_idle(); // the fills started before land first, in order
++            g_batch_wait_ns += (unsigned long long) std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                   std::chrono::steady_clock::now() - tw).count();
++        }
+         if (n == 0) {
+             return;
+         }
+diff --git a/core/src/moe/cache_fill.h b/core/src/moe/cache_fill.h
+index 845dcc3..3ac6a50 100644
+--- a/core/src/moe/cache_fill.h
++++ b/core/src/moe/cache_fill.h
+@@ -21,6 +21,9 @@ namespace bmoe {
+ struct CacheFillCounters {
+     unsigned long long sync_experts = 0, async_experts = 0, bytes = 0;
+     double sync_wait_s = 0.0;
++    // [opt-breakdown] Seconds a new fill batch waited behind the batch already in flight
++    // (serialization between batches, not reading). Diagnostics only.
++    double batch_wait_s = 0.0;
+ };
+ CacheFillCounters cache_fill_counters();
+ 
+diff --git a/third_party/llama.cpp/src/llama-moe-cache.cpp b/third_party/llama.cpp/src/llama-moe-cache.cpp
+index b0debbb..95a30b5 100644
+--- a/third_party/llama.cpp/src/llama-moe-cache.cpp
++++ b/third_party/llama.cpp/src/llama-moe-cache.cpp
+@@ -717,7 +717,7 @@ struct llama_moe_cache::impl {
+         return bytes;
+     }
+     // where the copy callback spends its time
+-    double t_wait_pref = 0, t_sync = 0, t_host = 0; size_t n_copy = 0;
++    double t_wait_pref = 0, t_sync = 0, t_host = 0; size_t n_copy = 0; double t_drain = 0, t_queue = 0; // [opt-breakdown]
+     std::vector<int32_t> ids;
+     std::vector<moe_cache_lru::fill> fills;
+     std::vector<moe_cache_lru::fill> cpu;
+@@ -1522,6 +1522,7 @@ struct llama_moe_cache::impl {
+             fill(nullptr, 0, false); // the predicted experts of this layer are in their slots
+             lo.prefetched = false;
+         }
++        const auto tc0a = std::chrono::steady_clock::now(); // [opt-breakdown] after the previous read-ahead batch is drained
+ 
+         // the get_rows that looks up the slots of the selected experts
+         const int n_nodes = ggml_graph_n_nodes(graph);
+@@ -1702,17 +1703,23 @@ struct llama_moe_cache::impl {
+ 
+         {
+             const auto tc3 = std::chrono::steady_clock::now();
++            t_drain     += std::chrono::duration<double, std::milli>(tc0a - tc0).count(); // [opt-breakdown]
++            t_queue     += std::chrono::duration<double, std::milli>(tc1 - tc0a).count(); // [opt-breakdown]
+             t_wait_pref += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+             t_sync      += std::chrono::duration<double, std::milli>(tc2 - tc1).count();
+             t_host      += std::chrono::duration<double, std::milli>(tc3 - tc2).count();
+             n_copy++;
++            // [opt-breakdown] The same split as log_stats, while generation runs.
++            if (n_copy % 256 == 0) {
++                LLAMA_LOG_INFO("llama_moe_cache: copy breakdown %zu: drain %.1f ms, queue %.1f ms, wait device %.1f ms, host %.1f ms\n", n_copy, t_drain, t_queue, t_sync, t_host);
++            }
+         }
+         return true;
+     }
+ 
+     void log_stats() const {
+         if (n_copy > 0) {
+-            LLAMA_LOG_INFO("llama_moe_cache: copy callbacks %zu: wait prefetch %.1f ms, wait device %.1f ms, host %.1f ms\n", n_copy, t_wait_pref, t_sync, t_host);
++            LLAMA_LOG_INFO("llama_moe_cache: copy callbacks %zu: wait prefetch %.1f ms (drain %.1f + queue %.1f), wait device %.1f ms, host %.1f ms\n", n_copy, t_wait_pref, t_drain, t_queue, t_sync, t_host); // [opt-breakdown]
+         }
+         auto log = [](const char * name, const stats & st) {
+             const size_t n = st.hits + st.misses;
