@@ -1,0 +1,40 @@
+diff --git a/core/include/bmoe/planner.h b/core/include/bmoe/planner.h
+index 6472279..72e5538 100644
+--- a/core/include/bmoe/planner.h
++++ b/core/include/bmoe/planner.h
+@@ -118,7 +118,9 @@ struct PlannerPolicy {
+     // "A device computes the graph" is any of: layers on a device of its own, a device expert cache, or
+     // a prefill device (one the plan arms is held to it once armed). The image floor
+     // (RunConfig::graph_width_floor) does not lift it: an image past it is refused instead.
+-    uint32_t ubatch_max_device = 8192;
++    // stage4-mem: iPhone 17 (8 GB) build: one prefill pass is at most 512 tokens wide, so the
++    // compute buffers stay small and the expert cache keeps the room. A longer prompt takes more passes.
++    uint32_t ubatch_max_device = 512;
+ 
+     // The shortest context a plan shortens one to, where the person set none and the one given leaves
+     // the expert cache under a token cycle (plan_on_facts). llama.cpp's own: the shortest context its
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+index bb1606a..9da0768 100644
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -4526,6 +4526,7 @@ struct Session::Impl::Turn {
+                        (unsigned long long) (ds.cache_budget_bytes >> 20), n_predict);
+         }
+         int diag_last = 0; // [i17diag] n_gen at the last heartbeat line
++        uint64_t diag_min_headroom_mib = ~0ull; // [stage4-mem] lowest headroom seen this answer
+         // A knob trial in progress takes up where the last turn left it.
+         trial_guarded([&] { im.resume_trial(); });
+         while (n_gen < n_predict) {
+@@ -4552,6 +4553,12 @@ struct Session::Impl::Turn {
+             if (n_gen - diag_last >= 32) {
+                 diag_last = n_gen;
+                 const IExpertSource::Stats ds = moe.enabled ? im.source.stats() : IExpertSource::Stats{};
++                {
++                    const uint64_t now_mib = (uint64_t) (pio::mem_available_bytes() >> 20);
++                    if (now_mib < diag_min_headroom_mib) diag_min_headroom_mib = now_mib;
++                    log_printf(LogLevel::Info, "[stage4-mem] gen %d: lowest headroom so far %llu MiB", n_gen,
++                               (unsigned long long) diag_min_headroom_mib);
++                }
+                 log_printf(LogLevel::Info,
+                            "[i17diag] gen %d: headroom %llu MiB, cache resident %llu of %llu MiB, "
+                            "hits %lld/%lld, read %llu MiB, evictions %lld",
