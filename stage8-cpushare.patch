@@ -1,0 +1,21 @@
+diff --git a/core/src/plan/planner.cpp b/core/src/plan/planner.cpp
+index 9f4d7b0..ffb1cc6 100644
+--- a/core/src/plan/planner.cpp
++++ b/core/src/plan/planner.cpp
+@@ -4833,7 +4833,15 @@ Plan shared_device_cache(Plan p,
+     // fewer. Measured on a 16 GB laptop, Qwen3.6-35B, 2959-token prompt: 215 tok/s in 1024-token passes, 390 in one
+     // pass, the decode's cache unchanged.
+     uint32_t lent_width = 0;
+-    if (!req.is_pinned("device-cache-lend")) c.moe.device_cache_lend = true;
++    // opt-all-v4 (experiment): the cores sit idle while the device waits on flash, so half of the cache's misses
++    // are computed on the host from the host copy instead of read and uploaded (llama.cpp PR #30966, the
++    // device-cache-cpu-share setting). The lend mode needs no CPU share, so it is off here and the prompt's pass
++    // stays at the planned width. Untested on the user's phone: effect unknown.
++    if (!req.is_pinned("device-cache-cpu-share") && !req.is_pinned("device-cache-lend")) {
++        c.moe.device_cache_cpu_share = 0.5f;
++        c.moe.device_cache_lend = false;
++    }
++    if (!req.is_pinned("device-cache-lend") && c.moe.device_cache_cpu_share <= 0.0f) c.moe.device_cache_lend = true;
+     if (c.moe.device_cache_lend && !req.is_pinned("ubatch") && projected.compute_width > 0) {
+         auto buffers = [&](uint32_t w) {
+             const Placement at = projected.at_width(w);
