@@ -1,0 +1,156 @@
+diff --git a/core/src/io/platform_io.cpp b/core/src/io/platform_io.cpp
+index bb8bc68..5194a9c 100644
+--- a/core/src/io/platform_io.cpp
++++ b/core/src/io/platform_io.cpp
+@@ -59,6 +59,8 @@
+ #endif
+ #if defined(__APPLE__)
+ #include <TargetConditionals.h>
++#include <pthread/qos.h>   // [opt-io2] pthread_set_qos_class_self_np; see raise_io_priority
++#include <sys/iopolicy.h>  // [opt-io2] setiopolicy_np; see raise_io_priority
+ #include <mach-o/dyld.h> // this executable's own path; see run_self
+ #include <mach/mach.h>
+ #include <mach/vm_purgable.h> // discardable cache spans; see vm_offer
+@@ -394,6 +396,16 @@ long long pread_at(fd_t fd, void * buf, size_t count, uint64_t off) {
+     return (long long) pread(fd, buf, count, (off_t) off);
+ }
+ 
++void raise_io_priority() {
++#if defined(__APPLE__)
++    // [opt-io2] The fill lanes spend their lives in pread. Ask for user-initiated QoS and the disk
++    // policy's important class so neither the scheduler nor the I/O stack batches those reads with
++    // background work. Both are per-thread and cheap; a no-op everywhere else.
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
++    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_IMPORTANT);
++#endif
++}
++
+ uint64_t file_size(fd_t fd) {
+     // fstat rather than a seek pair: every consumer reads with pread, so the fd's file position is
+     // never used — and mutating shared fd state to answer a question about the file is a trap waiting
+diff --git a/core/src/io/platform_io.h b/core/src/io/platform_io.h
+index f9fe524..15b1401 100644
+--- a/core/src/io/platform_io.h
++++ b/core/src/io/platform_io.h
+@@ -81,6 +81,11 @@ size_t direct_alignment(fd_t fd);
+ // sector, so it stays correct on storage that wants less.
+ constexpr size_t direct_align_fallback = 4096;
+ 
++// [opt-io2] Raise the calling thread's I/O standing: user-initiated QoS plus the disk policy's
++// important class where the platform has them, a no-op elsewhere. The fill lanes spend their life
++// inside pread; whether iOS serves those reads any sooner for it is what this build measures.
++void raise_io_priority();
++
+ // The span two independently written atomics must keep apart so they never share a cache line:
+ // 128 bytes on Apple's cores, 64 on x86 and the other arm64 cores this engine has run on. It
+ // sizes the padding of the hottest poll in the engine, one flag per expert and projection, so it
+diff --git a/core/src/moe/cache_fill.cpp b/core/src/moe/cache_fill.cpp
+index f3cbbb3..1f549a0 100644
+--- a/core/src/moe/cache_fill.cpp
++++ b/core/src/moe/cache_fill.cpp
+@@ -6,6 +6,7 @@
+ #include "ggml.h"
+ #include "llama.h"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+@@ -52,6 +53,7 @@ struct CacheFill::Impl {
+     int async_delay_us = 0;   // debug: how long a background batch waits before it reads
+ 
+     void work(int lane) {
++        pio::raise_io_priority(); // [opt-io2]
+         uint64_t seen = 0;
+         for (;;) {
+             {
+@@ -131,6 +133,28 @@ struct CacheFill::Impl {
+                 abort();
+             }
+         }
++        // [opt-io2] Issue the batch in file-offset order: a lane's next read then sits near its
++        // last, which costs a scattered device nothing and lets a forward-looking one coalesce.
++        // Same fills, same slots: the order they land in is not part of the answer.
++        {
++            std::vector<size_t> ord(n);
++            for (size_t i = 0; i < n; ++i) ord[i] = i;
++            std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
++                const uint64_t oa = where[a].second + (uint64_t) jobs[a].expert * jobs[a].w->nb[2];
++                const uint64_t ob = where[b].second + (uint64_t) jobs[b].expert * jobs[b].w->nb[2];
++                return oa < ob;
++            });
++            std::vector<llama_moe_cache_fill> oj;
++            std::vector<std::pair<int, uint64_t>> ow;
++            oj.reserve(n);
++            ow.reserve(n);
++            for (size_t i = 0; i < n; ++i) {
++                oj.push_back(jobs[ord[i]]);
++                ow.push_back(where[ord[i]]);
++            }
++            jobs.swap(oj);
++            where.swap(ow);
++        }
+         if (async && async_delay_us > 0) {
+             // debug: the slot holds no expert until its fill lands (all ones: NaN in a float, garbage in a
+             // block), so a lookup that reads it early cannot pass for a right one
+@@ -191,6 +215,8 @@ CacheFill::install(llama_context * ctx, const std::string & model_path, int lane
+     for (int i = 0; i < lanes; ++i) {
+         impl->lanes.emplace_back([p = impl.get(), i] { p->work(i); });
+     }
++    fprintf(stderr,
++            "bmoe: [opt-io2] fill lanes at user-initiated QoS with the important disk policy; fill batches issued in file-offset order\n");
+     if (!llama_set_moe_cache_fill(ctx, &Impl::cb, impl.get())) {
+         return nullptr;
+     }
+diff --git a/core/src/plan/storage_probe.cpp b/core/src/plan/storage_probe.cpp
+index 32fa73c..0819d86 100644
+--- a/core/src/plan/storage_probe.cpp
++++ b/core/src/plan/storage_probe.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cstdio>
+ #include <thread>
+ #include <vector>
+ 
+@@ -378,6 +379,39 @@ void probe_storage(HardwareProfile & hw, const char * model_path, uint64_t slice
+     if (mapped_rate > 0.0 && unmapped_rate > 0.0 && mapped_rate < 0.7 * unmapped_rate) {
+         hw.storage.mapping_serialises_reads = Tri::Yes;
+     }
++
++    // [opt-io2] Cold-vs-reread bench. The curve above runs right after the bandwidth stage warmed
++    // parts of the file, and Apple's F_NOCACHE does not bypass pages that are already resident, so
++    // its fastest numbers can be cache-assisted. This bench reads each block once (cold), reads the
++    // SAME blocks again on the same uncached fd, then again on a buffered fd: a cold number far
++    // below the curve's best says the curve was assisted, a fast uncached reread says F_NOCACHE
++    // kept nothing out, and a fast buffered reread says the page cache would serve repeat reads.
++    // Diagnostics only: nothing here changes a plan or a fill.
++    {
++        const uint64_t cold_seed0 = 0xC011D5EEDull;
++        const uint64_t cold_step = 0x9E3779B9ull;
++        const uint64_t cold_sizes[2] = {slice, largest};
++        const int cold_lanes[2] = {1, 4};
++        uint64_t cs = cold_seed0;
++        for (uint64_t sz : cold_sizes) {
++            for (int ln : cold_lanes) {
++                const double cold = timed_read(rd, sz, ln, per_lane, cs, Pattern::Spread);
++                const double redo = timed_read(rd, sz, ln, per_lane, cs, Pattern::Spread);
++                fprintf(stderr,
++                        "bmoe: [opt-coldbench] %4llu KiB x%d lanes: cold %7.1f MiB/s, reread on the uncached fd %7.1f MiB/s\n",
++                        (unsigned long long) (sz >> 10), ln, cold, redo);
++                cs += cold_step;
++            }
++        }
++        FileReader brd;
++        if (brd.open(model_path, k_lanes_max, /*direct=*/false, (size_t) largest)) {
++            // The second cold point's blocks (slice x 4 lanes), read through the page cache.
++            const double warm = timed_read(brd, slice, 4, per_lane, cold_seed0 + cold_step, Pattern::Spread);
++            fprintf(stderr,
++                    "bmoe: [opt-coldbench] buffered reread of the second point's blocks: %7.1f MiB/s (what the page cache would serve repeats at)\n",
++                    warm);
++        }
++    }
+ }
+ 
+ } // namespace bmoe
