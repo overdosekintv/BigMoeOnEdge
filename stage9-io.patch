@@ -1,0 +1,13 @@
+diff --git a/core/src/plan/planner.cpp b/core/src/plan/planner.cpp
+index 9f4d7b0..668fe8b 100644
+--- a/core/src/plan/planner.cpp
++++ b/core/src/plan/planner.cpp
+@@ -4850,7 +4850,7 @@ Plan shared_device_cache(Plan p,
+     // a lane count or read-ahead the caller typed is a pin this rule keeps
+     if (!req.is_pinned("device-cache-fill-lanes")) c.moe.device_cache_fill_lanes = (int) lanes;
+     if (!req.is_pinned("device-cache-read-ahead"))
+-        c.moe.device_cache_read_ahead = (int) m.n_expert_used; // the router's own top-k, one layer ahead
++        c.moe.device_cache_read_ahead = 16; // opt-io-v2: read-ahead 16 experts per layer (default: n_expert_used = 8)
+     // served, and timed as it serves; a size given by hand is not the plan's, so its rate is not recorded as one
+     if (mk.device_cache_tps <= 0.0 && !sized_by_caller) c.trial.device_tier = 1;
+     // The device computes this model whole now: its answers are compared with the cores' before it serves,
