@@ -1,0 +1,148 @@
+diff --git a/examples/ios/app/Sources/App/RootView.swift b/examples/ios/app/Sources/App/RootView.swift
+index d1935a4..e179278 100644
+--- a/examples/ios/app/Sources/App/RootView.swift
++++ b/examples/ios/app/Sources/App/RootView.swift
+@@ -93,11 +93,14 @@ struct RootView: View {
+ 
+     @ViewBuilder
+     private func content(_ s: Screen) -> some View {
++        // Type-erased, as ItemView's kinds are: a bare switch makes the result a stack of nested
++        // conditional types, whose metadata the tab hierarchy rebuilds as the screens update.
++        // Which screen each case shows is unchanged.
+         switch s {
+-        case .chat: ChatView(openModels: { nav.open(.models) })
+-        case .models: ModelsView()
+-        case .plan: PlanView()
+-        case .settings: SettingsView()
++        case .chat: AnyView(ChatView(openModels: { nav.open(.models) }))
++        case .models: AnyView(ModelsView())
++        case .plan: AnyView(PlanView())
++        case .settings: AnyView(SettingsView())
+         }
+     }
+ 
+@@ -266,14 +269,17 @@ struct StatusLine: View {
+         }
+     }
+ 
++    /// The one action the line offers, by the engine's state. The branches are type-erased: which
++    /// one stands changes as the engine's state does, and the conditional type the chain would
++    /// make is rebuilt at each change. What each branch shows and does is unchanged.
+     @ViewBuilder
+     private var action: some View {
+         if !engine.serverUp {
+-            Button("開始") { engine.start() }.buttonStyle(.appSecondary)
++            AnyView(Button("開始") { engine.start() }.buttonStyle(.appSecondary))
+         } else if unseen {
+-            Button("停止") { Task { await engine.cancel() } }.buttonStyle(.appSecondary)
++            AnyView(Button("停止") { Task { await engine.cancel() } }.buttonStyle(.appSecondary))
+         } else if let s = engine.info?.state, s == .empty || s == .error, nav.screen != .models {
+-            Button("モデル") { nav.open(.models) }.buttonStyle(.appSecondary)
++            AnyView(Button("モデル") { nav.open(.models) }.buttonStyle(.appSecondary))
+         }
+     }
+ 
+diff --git a/examples/ios/app/Sources/Chat/ChatView.swift b/examples/ios/app/Sources/Chat/ChatView.swift
+index 401956a..ad6bda0 100644
+--- a/examples/ios/app/Sources/Chat/ChatView.swift
++++ b/examples/ios/app/Sources/Chat/ChatView.swift
+@@ -205,16 +205,17 @@ struct Composer: View {
+             HStack(alignment: .center, spacing: Grid.s) {
+                 controls
+                 Spacer(minLength: 0)
+-                if chat.running {
+-                    Button { chat.stop() } label: { Image(systemName: "stop.fill").frame(width: 22, height: 22) }
+-                        .buttonStyle(.appDestructive)
+-                        .accessibilityLabel("停止")
+-                } else {
+-                    Button(action: submit) { Image(systemName: "arrow.up").frame(width: 22, height: 22) }
+-                        .buttonStyle(.appPrimary)
+-                        .disabled(!canSubmit)
+-                        .accessibilityLabel(choosing ? "選ぶ" : "送信")
++                // One button, not a conditional pair: the pair's two shapes made this row a
++                // conditional type, rebuilt as a turn starts and ends. Its image, style, action
++                // and label follow `chat.running`, as the pair's did; what it does is unchanged.
++                Button {
++                    if chat.running { chat.stop() } else { submit() }
++                } label: {
++                    Image(systemName: chat.running ? "stop.fill" : "arrow.up").frame(width: 22, height: 22)
+                 }
++                .buttonStyle(chat.running ? .appDestructive : .appPrimary)
++                .disabled(!chat.running && !canSubmit)
++                .accessibilityLabel(chat.running ? "停止" : choosing ? "選ぶ" : "送信")
+             }
+         }
+         // A sheet of its own: the field's strong edge, a soft shadow, a control's corner.
+diff --git a/examples/ios/app/Sources/Chat/ItemViews.swift b/examples/ios/app/Sources/Chat/ItemViews.swift
+index b4a777b..b359641 100644
+--- a/examples/ios/app/Sources/Chat/ItemViews.swift
++++ b/examples/ios/app/Sources/Chat/ItemViews.swift
+@@ -96,37 +96,47 @@ struct AssistantMessageView: View {
+     var body: some View {
+         VStack(alignment: .leading, spacing: Grid.s) {
+             if !item.reasoning.isEmpty { ThinkingView(text: item.reasoning, streaming: item.streaming && item.text.isEmpty) }
++            // What the answer shows changes shape as the turn runs — reading, the Markdown, the
++            // rate, then the finished footer — and each change rebuilds this row of the list. The
++            // branches that flip are type-erased, so no nested conditional type is among what is
++            // rebuilt; what each branch shows is unchanged.
+             if !item.text.isEmpty {
+-                AnswerMarkdown(source: item.text).foregroundStyle(Palette.text)
++                AnyView(AnswerMarkdown(source: item.text).foregroundStyle(Palette.text))
+             } else if item.streaming && item.reasoning.isEmpty {
+-                Text("メッセージを読んでいます…").font(.ui(15)).foregroundStyle(Palette.muted)
++                AnyView(Text("メッセージを読んでいます…").font(.ui(15)).foregroundStyle(Palette.muted))
+             }
+             if item.streaming {
+                 // This turn's rate only: the last answer's average stays until the next token.
+                 if chat.running, engine.live.step > 0, !engine.live.finished {
+-                    Text(TurnFigures.liveLine(rate: engine.live.rate))
+-                        .font(.figure(13, weight: .medium)).foregroundStyle(Palette.muted)
+-                        .accessibilityLabel("生成中：\(TurnFigures.liveLine(rate: engine.live.rate))")
++                    AnyView(
++                        Text(TurnFigures.liveLine(rate: engine.live.rate))
++                            .font(.figure(13, weight: .medium)).foregroundStyle(Palette.muted)
++                            .accessibilityLabel("生成中：\(TurnFigures.liveLine(rate: engine.live.rate))")
++                    )
+                 }
+             } else {
+-                HStack(spacing: Grid.m) {
+-                    if !item.text.isEmpty {
+-                        Button {
+-                            UIPasteboard.general.string = item.text
+-                            copied = true
+-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+-                        } label: {
+-                            Label(copied ? "コピー済み" : "コピー", systemImage: copied ? "checkmark" : "doc.on.doc")
++                AnyView(
++                    VStack(alignment: .leading, spacing: Grid.s) {
++                        HStack(spacing: Grid.m) {
++                            if !item.text.isEmpty {
++                                Button {
++                                    UIPasteboard.general.string = item.text
++                                    copied = true
++                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
++                                } label: {
++                                    Label(copied ? "コピー済み" : "コピー", systemImage: copied ? "checkmark" : "doc.on.doc")
++                                }
++                                .accessibilityLabel("コピー")
++                            }
++                            if answerAgain {
++                                Button { chat.answerAgain() } label: { Label("もう一度回答", systemImage: "arrow.clockwise") }
++                                    .disabled(chat.running)
++                            }
+                         }
+-                        .accessibilityLabel("コピー")
+-                    }
+-                    if answerAgain {
+-                        Button { chat.answerAgain() } label: { Label("もう一度回答", systemImage: "arrow.clockwise") }
+-                            .disabled(chat.running)
++                        .font(.ui(13, weight: .medium)).foregroundStyle(Palette.muted).buttonStyle(.borderless)
++                        if let f = chat.figures[item.id] { TurnFiguresView(summary: f.summary, nCtx: f.nCtx) }
+                     }
+-                }
+-                .font(.ui(13, weight: .medium)).foregroundStyle(Palette.muted).buttonStyle(.borderless)
+-                if let f = chat.figures[item.id] { TurnFiguresView(summary: f.summary, nCtx: f.nCtx) }
++                )
+             }
+         }
+         .padding(Grid.m)

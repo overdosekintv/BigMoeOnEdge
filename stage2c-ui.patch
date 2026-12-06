@@ -1,0 +1,40 @@
+diff --git a/examples/ios/app/Sources/Chat/ChatView.swift b/examples/ios/app/Sources/Chat/ChatView.swift
+index ad6bda0..e85422c 100644
+--- a/examples/ios/app/Sources/Chat/ChatView.swift
++++ b/examples/ios/app/Sources/Chat/ChatView.swift
+@@ -72,8 +72,11 @@ struct ChatView: View {
+                             Button("閉じる") { chat.migrationNote = nil }.buttonStyle(.appSecondary)
+                         }
+                     }
+-                    if chat.items.isEmpty && !chat.running && chat.decisions.isEmpty {
+-                        if chat.loadingConversation { ProgressView().frame(maxWidth: .infinity).padding(.top, Grid.xl) } else { empty }
++                    if chat.items.isEmpty && !chat.running && chat.decisions.isEmpty && chat.loadingConversation {
++                        ProgressView().frame(maxWidth: .infinity).padding(.top, Grid.xl)
++                    }
++                    if chat.items.isEmpty && !chat.running && chat.decisions.isEmpty && !chat.loadingConversation {
++                        empty
+                     }
+                     ForEach(chat.items) { item in
+                         ItemView(item: item, answerAgain: item.id == chat.answerAgainOn, edit: { editing = $0 })
+diff --git a/examples/ios/app/Sources/Chat/ItemViews.swift b/examples/ios/app/Sources/Chat/ItemViews.swift
+index b359641..3ad1f17 100644
+--- a/examples/ios/app/Sources/Chat/ItemViews.swift
++++ b/examples/ios/app/Sources/Chat/ItemViews.swift
+@@ -10,12 +10,12 @@ struct ItemView: View {
+     let answerAgain: Bool
+     let edit: (ConversationItem) -> Void
+ 
+-    var body: some View {
++    var body: AnyView {
+         switch item.kind {
+-        case .user: AnyView(UserMessageView(item: item, edit: edit))
+-        case .assistant: AnyView(AssistantMessageView(item: item, answerAgain: answerAgain))
+-        case .notice: AnyView(NoticeRow(item: item))
+-        case .other: AnyView(EmptyView())
++        case .user: return AnyView(UserMessageView(item: item, edit: edit))
++        case .assistant: return AnyView(AssistantMessageView(item: item, answerAgain: answerAgain))
++        case .notice: return AnyView(NoticeRow(item: item))
++        case .other: return AnyView(EmptyView())
+         }
+     }
+ }
