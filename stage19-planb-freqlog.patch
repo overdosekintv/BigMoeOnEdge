@@ -1,0 +1,69 @@
+diff --git a/third_party/llama.cpp/src/llama-moe-cache.cpp b/third_party/llama.cpp/src/llama-moe-cache.cpp
+index 95a30b59b..2ec234ed0 100644
+--- a/third_party/llama.cpp/src/llama-moe-cache.cpp
++++ b/third_party/llama.cpp/src/llama-moe-cache.cpp
+@@ -30,8 +30,8 @@ namespace {
+ // class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
+ // victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
+ struct moe_cache_lru {
+-    static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
+-    static constexpr float crf_half_life = 128.0f; // tokens
++    static constexpr int   n_class  = 4; // [opt-planb] half-life 8: floor(log2(1/(1 - 2^(-1/crf_half_life)))) classes. Was 8 at 128.
++    static constexpr float crf_half_life = 8.0f; // tokens [opt-planb] was 128: keep the recently useful, evict the long-unused sooner
+ 
+     int32_t n_expert = 0;
+     int32_t n_slots  = 0;
+@@ -718,6 +718,9 @@ struct llama_moe_cache::impl {
+     }
+     // where the copy callback spends its time
+     double t_wait_pref = 0, t_sync = 0, t_host = 0; size_t n_copy = 0; double t_drain = 0, t_queue = 0; // [opt-breakdown]
++    // [opt-freqlog] Per-expert selection counts per canonical layer: the skew this answers decides
++    // whether pinning a fixed set of hot experts in memory is worth anything. Diagnostics only.
++    std::vector<std::vector<uint32_t>> freq;
+     std::vector<int32_t> ids;
+     std::vector<moe_cache_lru::fill> fills;
+     std::vector<moe_cache_lru::fill> cpu;
+@@ -1573,6 +1576,13 @@ struct llama_moe_cache::impl {
+         if (sel_host != nullptr) {
+             memcpy(ids.data(), sel_host, ggml_nbytes(sel));
+         }
++        {
++            // [opt-freqlog]
++            if (freq.size() <= (size_t) il) freq.resize((size_t) il + 1);
++            if (freq[(size_t) il].empty()) freq[(size_t) il].assign(1024, 0);
++            for (int32_t e : ids)
++                if (e >= 0 && (size_t) e < freq[(size_t) il].size()) freq[(size_t) il][(size_t) e]++;
++        }
+         if (pred_host != nullptr) {
+             memcpy(pred_logits.data(), pred_host, ggml_nbytes(lo.pred));
+         }
+@@ -1717,7 +1727,28 @@ struct llama_moe_cache::impl {
+         return true;
+     }
+ 
+-    void log_stats() const {
++    void log_stats() {
++        // [opt-freqlog] How concentrated each layer's selections are: the fewest experts covering
++        // 50% / 80% of that layer's uses, and the top expert's share. Small numbers = a fixed
++        // resident set would serve most of the layer; near-uniform = pinning buys nothing.
++        for (size_t i = 0; i < freq.size(); ++i) {
++            const std::vector<uint32_t> & f = freq[i];
++            uint64_t total = 0;
++            for (uint32_t c : f) total += c;
++            if (total == 0) continue;
++            std::vector<uint32_t> sorted = f;
++            std::sort(sorted.rbegin(), sorted.rend());
++            uint64_t acc = 0;
++            size_t n50 = 0, n80 = 0;
++            for (size_t k = 0; k < sorted.size(); ++k) {
++                if (sorted[k] == 0) break;
++                acc += sorted[k];
++                if (n50 == 0 && acc * 2 >= total) n50 = k + 1;
++                if (acc * 5 >= total * 4) { n80 = k + 1; break; }
++            }
++            LLAMA_LOG_INFO("llama_moe_cache: freq layer %2zu: %llu uses, %zu experts cover 50%%, %zu cover 80%%, top expert %.1f%%\n",
++                           i, (unsigned long long) total, n50, n80, sorted.empty() ? 0.0 : 100.0 * sorted[0] / total);
++        }
+         if (n_copy > 0) {
+             LLAMA_LOG_INFO("llama_moe_cache: copy callbacks %zu: wait prefetch %.1f ms (drain %.1f + queue %.1f), wait device %.1f ms, host %.1f ms\n", n_copy, t_wait_pref, t_drain, t_queue, t_sync, t_host); // [opt-breakdown]
+         }
