@@ -68,3 +68,20 @@ index 04a59d4..2d5683a 100644
              if (n_gen - diag_last >= 32) {
                  diag_last = n_gen;
                  const IExpertSource::Stats ds = moe.enabled ? im.source.stats() : IExpertSource::Stats{};
+diff --git a/core/src/plan/planner.cpp b/core/src/plan/planner.cpp
+index 9f4d7b0..3b2970e 100644
+--- a/core/src/plan/planner.cpp
++++ b/core/src/plan/planner.cpp
+@@ -4850,7 +4850,11 @@ Plan shared_device_cache(Plan p,
+     // a lane count or read-ahead the caller typed is a pin this rule keeps
+     if (!req.is_pinned("device-cache-fill-lanes")) c.moe.device_cache_fill_lanes = (int) lanes;
+     if (!req.is_pinned("device-cache-read-ahead"))
+-        c.moe.device_cache_read_ahead = (int) m.n_expert_used; // the router's own top-k, one layer ahead
++        // opt-ra0-v1: off by default. On the user's iPhone 17 (A19, 8 GB) the top-8 read-ahead read
++        // ~256 MiB per token at 2.8 tok/s where 0 read ~150 MiB per token at 3.3 tok/s: most guesses
++        // were never selected and their flash traffic cost more than the hits saved. A value the
++        // caller pins still wins. (Was: the router's own top-k, one layer ahead.)
++        c.moe.device_cache_read_ahead = 0;
+     // served, and timed as it serves; a size given by hand is not the plan's, so its rate is not recorded as one
+     if (mk.device_cache_tps <= 0.0 && !sized_by_caller) c.trial.device_tier = 1;
+     // The device computes this model whole now: its answers are compared with the cores' before it serves,
