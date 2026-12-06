@@ -1,0 +1,86 @@
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+index 04a59d4..2d5683a 100644
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -64,6 +64,31 @@
+ #include <utility>
+ #include <vector>
+ 
++
++// [opt-all-v2] Crash breadcrumbs. A signal the app can catch (segfault, abort, bus error) leaves one line
++// with the signal number and the last token count, then a short backtrace, on stderr. A kill the system
++// sends (out of memory, watchdog) cannot be caught: the 8-token beats above are what is left of those.
++#include <csignal>
++#include <execinfo.h>
++#include <unistd.h>
++static std::atomic<int> g_diag_gen{0};
++static void diag_crash_handler(int sig) {
++    char buf[96];
++    int n = snprintf(buf, sizeof(buf), "\n[opt-all-v2] CRASH signal %d at gen %d\n", sig, g_diag_gen.load());
++    if (n > 0) (void) !write(2, buf, (size_t) n);
++    void * frames[24];
++    const int k = backtrace(frames, 24);
++    backtrace_symbols_fd(frames, k, 2);
++    signal(sig, SIG_DFL);
++    raise(sig);
++}
++static void diag_install_crash_handlers() {
++    static bool done = false;
++    if (done) return;
++    done = true;
++    for (int s : {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP}) signal(s, diag_crash_handler);
++}
++
+ namespace bmoe {
+ 
+ namespace {
+@@ -1677,7 +1702,7 @@ bool Session::Impl::create_contexts(Opening & o) {
+         const uint64_t room_now = (uint64_t) pio::mem_available_bytes();
+         const uint64_t keep = (uint64_t) 3072 << 20; // 1 GiB for the context + 2 GiB left free
+         const uint64_t grown_max = room_now > keep + first.cache_bytes ? room_now - keep : 0;
+-        const uint64_t cap = (uint64_t) first.cache_bytes + (uint64_t) first.cache_bytes / 2;
++        const uint64_t cap = (uint64_t) first.cache_bytes * 5 / 2; // opt-all-v2: up to 2.5x the plan (v1: 1.5x)
+         const uint64_t want = std::min<uint64_t>(grown_max, cap);
+         if (want > first.cache_bytes) {
+             log_printf(LogLevel::Info, "[stage5-offload] device expert cache grown from %zu to %llu MiB (headroom %llu MiB)",
+@@ -4545,6 +4570,8 @@ struct Session::Impl::Turn {
+                        (unsigned long long) (ds.cache_budget_bytes >> 20), n_predict);
+         }
+         int diag_last = 0; // [i17diag] n_gen at the last heartbeat line
++        int diag_beat = -1;
++        diag_install_crash_handlers();
+         uint64_t diag_min_headroom_mib = ~0ull; // [stage5-offload] lowest headroom seen this answer
+         // A knob trial in progress takes up where the last turn left it.
+         trial_guarded([&] { im.resume_trial(); });
+@@ -4569,6 +4596,15 @@ struct Session::Impl::Turn {
+             // [i17diag] A heartbeat every 32 tokens: if the process is killed mid-generation, the
+             // last of these lines is the state it died in — headroom shrinking toward zero points
+             // at the memory limit, a steady headroom at something else.
++            // [opt-all-v2] A short beat every 8 tokens, so the last line before a kill says how far it got.
++            g_diag_gen.store(n_gen);
++            if (n_gen % 8 == 0 && n_gen != diag_beat) {
++                diag_beat = n_gen;
++                const CacheFillCounters cf8 = cache_fill_counters();
++                log_printf(LogLevel::Info, "[opt-all-v2] beat gen %d: headroom %llu MiB, device cache waited %llu read-ahead %llu, %.1f s waited",
++                           n_gen, (unsigned long long) (pio::mem_available_bytes() >> 20), cf8.sync_experts,
++                           cf8.async_experts, cf8.sync_wait_s);
++            }
+             if (n_gen - diag_last >= 32) {
+                 diag_last = n_gen;
+                 const IExpertSource::Stats ds = moe.enabled ? im.source.stats() : IExpertSource::Stats{};
+diff --git a/core/src/plan/planner.cpp b/core/src/plan/planner.cpp
+index 9f4d7b0..3b2970e 100644
+--- a/core/src/plan/planner.cpp
++++ b/core/src/plan/planner.cpp
+@@ -4850,7 +4850,10 @@ Plan shared_device_cache(Plan p,
+     // a lane count or read-ahead the caller typed is a pin this rule keeps
+     if (!req.is_pinned("device-cache-fill-lanes")) c.moe.device_cache_fill_lanes = (int) lanes;
+     if (!req.is_pinned("device-cache-read-ahead"))
+-        c.moe.device_cache_read_ahead = (int) m.n_expert_used; // the router's own top-k, one layer ahead
++        // opt-all-v2: off. The user's iPhone 17 log showed ~178 experts per token read ahead against ~87 waited
++        // on, ~140 MiB read per token against ~22 MiB in the streaming mode: the guesses may be costing flash
++        // traffic. (Was: the router's own top-k, one layer ahead.)
++        c.moe.device_cache_read_ahead = 0;
+     // served, and timed as it serves; a size given by hand is not the plan's, so its rate is not recorded as one
+     if (mk.device_cache_tps <= 0.0 && !sized_by_caller) c.trial.device_tier = 1;
+     // The device computes this model whole now: its answers are compared with the cores' before it serves,
