@@ -120,3 +120,18 @@ index 62c8eef..845dcc3 100644
  class CacheFill {
  public:
      // Opens the model's shards on `lanes` reader lanes and installs the fill on ctx. nullptr where the
+diff --git a/core/include/bmoe/planner.h b/core/include/bmoe/planner.h
+index 6472279..72e5538 100644
+--- a/core/include/bmoe/planner.h
++++ b/core/include/bmoe/planner.h
+@@ -118,7 +118,9 @@ struct PlannerPolicy {
+     // "A device computes the graph" is any of: layers on a device of its own, a device expert cache, or
+     // a prefill device (one the plan arms is held to it once armed). The image floor
+     // (RunConfig::graph_width_floor) does not lift it: an image past it is refused instead.
+-    uint32_t ubatch_max_device = 8192;
++    // stage4-mem: iPhone 17 (8 GB) build: one prefill pass is at most 512 tokens wide, so the
++    // compute buffers stay small and the expert cache keeps the room. A longer prompt takes more passes.
++    uint32_t ubatch_max_device = 512;
+ 
+     // The shortest context a plan shortens one to, where the person set none and the one given leaves
+     // the expert cache under a token cycle (plan_on_facts). llama.cpp's own: the shortest context its
