@@ -1,0 +1,144 @@
+--- a/core/src/moe/gguf_offsets.h
++++ b/core/src/moe/gguf_offsets.h
+@@ -63,6 +63,10 @@
+     int n_expert = 0;
+     int n_expert_used = 0;
+     int n_embd = 0; // hidden state width: what a tensor crossing a backend boundary carries
++    // `<arch>.embedding_length_out`: the width of the rows the model writes out (llama.cpp's
++    // n_embd_out), which is what the target's nextn row buffer is sized by. The file's own value
++    // where it states one, n_embd where it does not - the fallback llama.cpp itself applies.
++    int n_embd_out = 0;
+     // `<arch>.attention.sliding_window`: how many positions a windowed layer attends to, 0 for a
+     // model without one. A context checkpoint of such a layer copies that many cells.
+     int n_swa = 0;
+--- a/core/src/moe/gguf_offsets.cpp
++++ b/core/src/moe/gguf_offsets.cpp
+@@ -85,6 +85,10 @@
+         // The hidden state's width. It is what a tensor crossing a host/device boundary actually
+         // carries, so the split probe needs it to measure a crossing at the size this model pays.
+         out.n_embd = meta_int(gctx, out.arch + ".embedding_length", 0);
++        // The output width (LLM_KV_EMBEDDING_LENGTH_OUT): wider than the hidden state on a model
++        // whose head writes rows of its own width (8192 against 2048 on Qwen4), and the width the
++        // nextn row buffer is reserved at, so the plan has to price that buffer by it.
++        out.n_embd_out = meta_int(gctx, out.arch + ".embedding_length_out", out.n_embd);
+         out.n_swa = meta_int(gctx, out.arch + ".attention.sliding_window", 0);
+         out.n_block = meta_int(gctx, out.arch + ".block_count", 0);
+         out.n_nextn = meta_int(gctx, out.arch + ".nextn_predict_layers", 0);
+--- a/core/include/bmoe/model_profile.h
++++ b/core/include/bmoe/model_profile.h
+@@ -146,6 +146,14 @@
+     // across a host/device boundary actually carries, so it is the shape the split probe measures
+     // a crossing at. Zero when the file does not state it, and the probe then declines.
+     uint32_t n_embd = 0;
++    // The width of the rows the model writes out (llama.cpp's n_embd_out, from the file's
++    // `embedding_length_out`): the target's nextn row buffer is reserved at this width, not at
++    // n_embd, and on a model whose head writes wider rows the two differ by a factor (8192
++    // against 2048 on Qwen4). n_embd where the file states no output width of its own.
++    uint32_t n_embd_out = 0;
++    // Nextn (multi-token-prediction) blocks the file declares (`<arch>.nextn_predict_layers`):
++    // a model that carries one has its row buffer reserved by every context, drafted or not.
++    uint32_t n_nextn = 0;
+     uint32_t n_vocab = 0; // `tokenizer.ggml.tokens`' count: the width of a row of logits
+ 
+     // How many expert tensors a layer has: three where gate/up/down are separate, two where gate
+--- a/core/src/plan/model_probe.cpp
++++ b/core/src/plan/model_probe.cpp
+@@ -65,6 +65,8 @@
+     m.n_expert = (uint32_t) std::max(0, meta.info.n_expert);
+     m.n_expert_used = (uint32_t) std::max(0, meta.info.n_expert_used);
+     m.n_embd = (uint32_t) std::max(0, meta.info.n_embd);
++    m.n_embd_out = (uint32_t) std::max(0, meta.info.n_embd_out);
++    m.n_nextn = (uint32_t) std::max(0, meta.info.n_nextn);
+     m.n_vocab = (uint32_t) std::max(0, meta.info.n_vocab);
+     m.n_swa = (uint32_t) std::max(0, meta.info.n_swa);
+ 
+--- a/core/src/plan/planner.cpp
++++ b/core/src/plan/planner.cpp
+@@ -916,16 +916,35 @@
+ // The compute is the draft's own graph: the fitter's slope per token at its width, without the
+ // target's intercept, which is the target's graph of every layer (on a rented 24 GB card the target
+ // reserved 3035 MiB at 8192 positions and its DFlash drafter 32 MiB at 32).
+-// 0 where no draft that runs on weights is armed.
++// One term is not the draft's at all: the row buffer the target keeps for a head's hidden states is
++// reserved by the target's own context whenever the model carries a nextn block, drafted or not, so
++// it is charged on every run of such a model (hidden_rows below). With no draft armed the rest is 0.
+ uint64_t draft_device_bytes(
+     const RunConfig & c, const ModelProfile & m, const Placement & pl, int draft, uint64_t file_weights) {
+-    if (!c.spec.uses_driver()) return 0;
++    // The buffer the target keeps for a head's rows is the target context's own: llama.cpp reserves
++    // it on the target's output device whenever the model carries a nextn block, whatever this run
++    // drafts with - F32, one row of the model's OUTPUT width per batch row and per sequence
++    // (h_nextn_dev_alloc, n_embd_out x (n_batch + n_seq_max); the batch is the context,
++    // session_config_from, and the engine runs one sequence). Charged at n_embd, and only beside an
++    // MTP head, before: on Qwen4 at a 16k context that priced 128 MiB of the 512 MiB the context
++    // reserves (n_embd_out 8192 against n_embd 2048), and on a run that drafts nothing it priced
++    // nothing at all, though its context reserves the same buffer - a plan filled that phantom
++    // room with cache and met the process limit at load instead. On a rented 16 GB card a 9842 MiB
++    // cache left no room for its rows beside Qwen3.6-35B at a 16k context: llama.cpp fell back to
++    // host rows, and the next allocation on the card aborted the decode.
++    const uint64_t hidden_rows =
++        m.n_nextn > 0 ? (uint64_t) sizeof(float) * (m.n_embd_out ? m.n_embd_out : m.n_embd) *
++                            ((uint64_t) std::max(1, c.n_ctx) + 1)
++                      : 0;
++    if (!c.spec.uses_driver()) return hidden_rows;
+     // A head inside the model is the target's own load: where the fitter placed the target with it
+     // (Placement::fitted_with_draft) its block is already in the placement's device bytes, and charging it
+     // again would take it twice out of a device expert cache.
+     const uint64_t weights =
+         c.spec.head_in_model() ? (pl.fitted_with_draft ? (uint64_t) 0 : m.mtp_block_bytes) : file_weights;
+-    if (m.draft_context_bytes > 0) return weights + m.draft_context_bytes;
++    // A stated draft context replaces the draft's KV and compute below; the target's row buffer
++    // (hidden_rows, above) is the target's own and is charged beside it, not inside it.
++    if (m.draft_context_bytes > 0) return weights + m.draft_context_bytes + hidden_rows;
+     const uint32_t width = (uint32_t) std::max(1 + std::max(0, draft), SpecConfig::draft_context_ubatch);
+     const uint64_t blocks = c.spec.is_drafter() ? std::max<uint32_t>(1, m.drafter.n_block) : 1;
+     const bool blocks_on_device = c.spec.head_in_model() || c.spec.draft_file_on_devices();
+@@ -946,13 +965,6 @@
+     const uint64_t layer_input = c.spec.is_drafter() ? (uint64_t) sizeof(float) * m.drafter.target_layers * m.n_embd *
+                                                            (uint64_t) std::max(1, c.n_ctx)
+                                                      : 0;
+-    // An MTP head reads the target's hidden states from a buffer the target keeps on its output device,
+-    // F32, one row of the model's width per batch row and per sequence (llama.cpp's h_nextn_dev_alloc,
+-    // n_embd_out x (n_batch + n_seq_max)), whatever the head's own home. On a rented 16 GB card a 9842 MiB
+-    // cache left no room for its 128 MiB beside Qwen3.6-35B at a 16k context: llama.cpp fell back to host
+-    // rows, and the next allocation on the card aborted the decode.
+-    const uint64_t hidden_rows =
+-        c.spec.is_mtp() ? (uint64_t) sizeof(float) * m.n_embd * ((uint64_t) std::max(1, c.n_ctx) + 1) : 0;
+     return weights + context + layer_input + hidden_rows;
+ }
+ 
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -1800,7 +1800,9 @@
+ 
+ // What the speculative driver allocates on the target's output device when it starts, beside the two
+ // contexts: F32 rows of the target's it reads, one per batch row. The MTP head reads the hidden states,
+-// n_embd x (n_batch + n_seq_max) (llama.cpp's h_nextn_dev_alloc); a draft model its target layers'
++// n_embd_out x (n_batch + n_seq_max) (llama.cpp's h_nextn_dev_alloc - the rows are the model's output
++// width, not its hidden width: 8192 against 2048 on Qwen4, so pricing them at n_embd understated the
++// room to check by four); a draft model its target layers'
+ // input, n_target_layers x n_embd x n_batch (layer_inp_dev_alloc). Both are moved to the host by
+ // llama.cpp where they do not fit, which leaves the card with nothing to spare. 0 without a driver.
+ uint64_t Session::Impl::draft_driver_device_bytes(Opening & o, uint32_t n_batch) {
+@@ -1808,7 +1810,9 @@
+     const GgufModelInfo & info = o.gguf();
+     if (!info.ok || info.n_embd <= 0) return 0;
+     const uint64_t row = sizeof(float) * (uint64_t) info.n_embd;
+-    if (draft_kind.is_head()) return row * ((uint64_t) n_batch + 1);
++    if (draft_kind.is_head())
++        return sizeof(float) * (uint64_t) (info.n_embd_out > 0 ? info.n_embd_out : info.n_embd) *
++               ((uint64_t) n_batch + 1);
+     if (!cfg.spec.has_draft_file()) return 0;
+     const GgufModelInfo d = read_gguf_model_info(cfg.spec.draft_file().c_str());
+     return d.ok && d.n_target_layers > 0 ? row * (uint64_t) d.n_target_layers * n_batch : 0;
+--- a/docs/hardware-planning.md
++++ b/docs/hardware-planning.md
+@@ -1662,7 +1662,7 @@
+   on its output device: F32, `target_layers × n_embd × n_batch` (llama.cpp's `layer_inp_dev`), where
+   the session's batch is its context. That buffer is the ~800 MiB the 24 GB card ran out on. An MTP
+   head reads the target's hidden states the same way: llama.cpp keeps their rows on the target's output
+-  device, F32, `n_embd × (n_batch + 1)` (`h_nextn_dev_alloc`), wherever the head is computed. On a rented
++  device, F32, `n_embd_out × (n_batch + 1)` (`h_nextn_dev_alloc`), wherever the head is computed. On a rented
+   16 GB card Qwen3.6-35B at a 16k context armed its head beside a 9842 MiB cache that left none of those
+   128 MiB. llama.cpp fell back to host rows, and the next allocation on the card aborted the decode
+   inside the CUDA backend. Both the fallback and the abort are upstream's, so the plan leaves the room.
