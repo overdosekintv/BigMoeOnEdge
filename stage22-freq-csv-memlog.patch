@@ -1,0 +1,168 @@
+diff --git a/third_party/llama.cpp/src/llama-moe-cache.cpp b/third_party/llama.cpp/src/llama-moe-cache.cpp
+--- a/third_party/llama.cpp/src/llama-moe-cache.cpp
++++ b/third_party/llama.cpp/src/llama-moe-cache.cpp
+@@ -19,6 +19,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <stdexcept>
++#include <string>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -721,6 +722,7 @@ struct llama_moe_cache::impl {
+     // [opt-freqlog] Per-expert selection counts per canonical layer: the skew this answers decides
+     // whether pinning a fixed set of hot experts in memory is worth anything. Diagnostics only.
+     std::vector<std::vector<uint32_t>> freq;
++    uint64_t freq_calls = 0; // [stage22] lookups counted; the CSV is rewritten every 1024
+     std::vector<int32_t> ids;
+     std::vector<moe_cache_lru::fill> fills;
+     std::vector<moe_cache_lru::fill> cpu;
+@@ -1235,6 +1237,7 @@ struct llama_moe_cache::impl {
+     }
+ 
+     ~impl() {
++        dump_freq(); // [stage22]
+         log_stats();
+         if (trace != nullptr) {
+             fclose(trace);
+@@ -1582,6 +1585,7 @@ struct llama_moe_cache::impl {
+             if (freq[(size_t) il].empty()) freq[(size_t) il].assign(1024, 0);
+             for (int32_t e : ids)
+                 if (e >= 0 && (size_t) e < freq[(size_t) il].size()) freq[(size_t) il][(size_t) e]++;
++            if (++freq_calls % 1024 == 0) dump_freq(); // [stage22]
+         }
+         if (pred_host != nullptr) {
+             memcpy(pred_logits.data(), pred_host, ggml_nbytes(lo.pred));
+@@ -1727,6 +1731,55 @@ struct llama_moe_cache::impl {
+         return true;
+     }
+ 
++    // [stage22] Writes the per-layer, per-expert selection counts to the file named by BMOE_FREQ_CSV
++    // (layer,expert,count; zero rows left out), and logs one summary line. Diagnostics only: nothing
++    // here changes which experts are used.
++    void dump_freq() {
++        uint64_t total_all = 0;
++        double sum50 = 0.0, sum80 = 0.0;
++        int n_layers_used = 0;
++        for (size_t i = 0; i < freq.size(); ++i) {
++            const std::vector<uint32_t> & f = freq[i];
++            uint64_t total = 0;
++            for (uint32_t c : f) total += c;
++            if (total == 0) continue;
++            std::vector<uint32_t> sorted = f;
++            std::sort(sorted.rbegin(), sorted.rend());
++            uint64_t acc = 0;
++            size_t n50 = 0, n80 = 0;
++            for (size_t k = 0; k < sorted.size(); ++k) {
++                if (sorted[k] == 0) break;
++                acc += sorted[k];
++                if (n50 == 0 && acc * 2 >= total) n50 = k + 1;
++                if (acc * 5 >= total * 4) { n80 = k + 1; break; }
++            }
++            total_all += total;
++            sum50 += (double) n50;
++            sum80 += (double) n80;
++            ++n_layers_used;
++        }
++        if (n_layers_used == 0) return;
++        const char * path = getenv("BMOE_FREQ_CSV");
++        bool wrote = false;
++        if (path != nullptr && *path != 0) {
++            const std::string tmp = std::string(path) + ".tmp";
++            FILE * fp = fopen(tmp.c_str(), "w");
++            if (fp != nullptr) {
++                fprintf(fp, "layer,expert,count\n");
++                for (size_t i = 0; i < freq.size(); ++i) {
++                    for (size_t e = 0; e < freq[i].size(); ++e) {
++                        if (freq[i][e] > 0) fprintf(fp, "%zu,%zu,%u\n", i, e, freq[i][e]);
++                    }
++                }
++                fclose(fp);
++                wrote = rename(tmp.c_str(), path) == 0;
++            }
++        }
++        LLAMA_LOG_INFO("[stage22] expert use so far: %llu selections over %d layers; on average %.1f experts cover 50%% and %.1f cover 80%% of a layer's uses; csv %s\n",
++                       (unsigned long long) total_all, n_layers_used, sum50 / n_layers_used, sum80 / n_layers_used,
++                       wrote ? "written" : "not written");
++    }
++
+     void log_stats() {
+         // [opt-freqlog] How concentrated each layer's selections are: the fewest experts covering
+         // 50% / 80% of that layer's uses, and the top expert's share. Small numbers = a fixed
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -1723,6 +1723,39 @@ bool Session::Impl::create_contexts(Opening & o) {
+                    "[stage21-v2] MTP on: device expert cache %zu -> %zu MiB (192 MiB kept free for the draft)",
+                    was_mtp >> 20, first.cache_bytes >> 20);
+     }
++    // [stage22] Where the expert-use counts (layer, expert, count) are written: the app's Documents
++    // folder, which the Files app shows. One file per model, rewritten as the run goes.
++    {
++        const char * home = getenv("HOME");
++        if (home != nullptr && *home != 0) {
++            std::string stem = cfg.model_path;
++            const size_t sl = stem.find_last_of('/');
++            if (sl != std::string::npos) stem = stem.substr(sl + 1);
++            const size_t dot = stem.rfind(".gguf");
++            if (dot != std::string::npos) stem = stem.substr(0, dot);
++            const std::string csv = std::string(home) + "/Documents/bmoe-freq-" + stem + ".csv";
++            setenv("BMOE_FREQ_CSV", csv.c_str(), 1);
++            log_printf(LogLevel::Info, "[stage22] expert-use counts will be written to Documents/bmoe-freq-%s.csv", stem.c_str());
++        }
++    }
++    // [stage22] When the whole device is already short of free memory at this point, give the device
++    // expert cache 128 MiB back (never below 704 MiB). Modest on purpose; the figures are logged.
++    if (device_cache_armed && first.cache_bytes > ((size_t) 704 << 20)) {
++        pio::DeviceMemory dm22;
++        if (pio::device_memory(&dm22)) {
++            const uint64_t sys_free = (uint64_t) dm22.available_bytes >> 20;
++            if (sys_free < 1500) {
++                const size_t was22 = first.cache_bytes;
++                first.cache_bytes -= (size_t) 128 << 20;
++                log_printf(LogLevel::Info,
++                           "[stage22] device free memory %llu MiB is under 1500 MiB: device expert cache %zu -> %zu MiB",
++                           (unsigned long long) sys_free, was22 >> 20, first.cache_bytes >> 20);
++            } else {
++                log_printf(LogLevel::Info, "[stage22] device free memory %llu MiB: device expert cache kept at %zu MiB",
++                           (unsigned long long) sys_free, first.cache_bytes >> 20);
++            }
++        }
++    }
+     // [i17diag] The plan beside the room there actually is, before llama.cpp is asked: on a phone
+     // the gap between the two is where a load that looked fine on paper is later killed, and the
+     // retries below only speak when an ask was refused — a first ask that opens can still leave
+@@ -4620,6 +4653,8 @@ struct Session::Impl::Turn {
+         int diag_last = 0; // [i17diag] n_gen at the last heartbeat line
+         // [stage21-v2] the device expert cache's own figures, counted from here (prefill excluded)
+         const CacheFillCounters v2_cf0 = cache_fill_counters();
++        CacheFillCounters v22_c = v2_cf0; // [stage22] counters at the last 32-token line
++        int v22_gen = 0;
+         // [opt-breakdown] cursors for the per-beat deltas of the breakdown line below
+         int diag_bd_last = 0;
+         double diag_bd_parse_s = 0.0, diag_bd_overhead_s = 0.0, diag_bd_batch_wait_s = 0.0;
+@@ -4687,6 +4722,24 @@ struct Session::Impl::Turn {
+                                miss_n, req, hit_pct,
+                                (double) (cfv.bytes - v2_cf0.bytes) / 1048576.0 / (double) (n_gen > 0 ? n_gen : 1));
+                 }
++                {
++                    // [stage22] The last 32 tokens on their own (not cumulative), and the device's own free
++                    // memory, so a change from one answer to the next (or a slide toward a kill) shows up.
++                    const CacheFillCounters c22 = cache_fill_counters();
++                    const double d_tok = (double) std::max(1, n_gen - v22_gen);
++                    log_printf(LogLevel::Info,
++                               "[stage22] gen %d, last %d tokens: %.0f expert reads per token (%.1f MiB per token); "
++                               "%d expert requests per token",
++                               n_gen, n_gen - v22_gen,
++                               (double) ((c22.sync_experts - v22_c.sync_experts) + (c22.async_experts - v22_c.async_experts)) / d_tok,
++                               (double) (c22.bytes - v22_c.bytes) / 1048576.0 / d_tok,
++                               std::max(1, im.n_expert_used) * std::max(1, im.n_layer));
++                    v22_c = c22;
++                    v22_gen = n_gen;
++                    char ph22[32];
++                    snprintf(ph22, sizeof ph22, "gen-%d", n_gen);
++                    detail::log_memory_snapshot(ph22);
++                }
+                 log_printf(LogLevel::Info,
+                            "[i17diag] gen %d: headroom %llu MiB, HOST-side file cache (not the device cache) resident "
+                            "%llu of %llu MiB, hits %lld/%lld, read %llu MiB, evictions %lld",
