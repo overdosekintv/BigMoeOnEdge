@@ -17,7 +17,7 @@ name: Build iOS IPA (unsigned, opt-io2-v1)
 
 on:
   push:
-    branches: [opt-io2-v1, opt-coldbench2-v1, opt-bfreq-v1, opt-bfreq-v2, opt-bfreq-v3, opt-bfreq-v3-m15]
+    branches: [opt-io2-v1, opt-coldbench2-v1, opt-bfreq-v1, opt-bfreq-v2, opt-bfreq-v3, opt-bfreq-v3-m15, opt-bfreq-v4, opt-bfreq-v4-m15]
   workflow_dispatch:
     inputs:
       skip_patches:
@@ -55,20 +55,21 @@ jobs:
       - name: Apply the fork's patches, if it carries any
         if: ${{ !inputs.skip_patches }}
         run: |
-          for p in ja-monitor.patch iphone17-stage1.patch stage2e-diag.patch stage2g-mdui.patch stage3-opt.patch stage6-all.patch stage7-v2.patch stage16-io2.patch stage17-breakdown.patch stage18-coldbench2.patch stage19-planb-freqlog.patch stage20-mtp-masked-hnextn.patch stage21-v2-mtp-cache-ux.patch stage22-freq-csv-memlog.patch; do
+          for p in ja-monitor.patch iphone17-stage1.patch stage2e-diag.patch stage2g-mdui.patch stage3-opt.patch stage6-all.patch stage7-v2.patch stage16-io2.patch stage17-breakdown.patch stage18-coldbench2.patch stage19-planb-freqlog.patch stage20-mtp-masked-hnextn.patch stage21-v2-mtp-cache-ux.patch stage22-freq-csv-memlog.patch stage23-lora-file.patch; do
             if [ -f "fork-files/$p" ]; then
               git apply --check "fork-files/$p"
               git apply "fork-files/$p"
               echo "applied fork-files/$p"
             else
               case "$p" in
-                stage20-*|stage21-*|stage22-*) echo "MISSING required patch $p"; exit 1 ;;
+                stage20-*|stage21-*|stage22-*|stage23-*) echo "MISSING required patch $p"; exit 1 ;;
               esac
               echo "no $p in the fork; skipping"
             fi
           done
           grep -q "stage21-v2" core/src/engine/session.cpp && echo "VERIFIED stage21 in tree"
           grep -q "stage22" core/src/engine/session.cpp && echo "VERIFIED stage22 in session.cpp"
+          grep -q "stage23" core/src/engine/session.cpp && echo "VERIFIED stage23 in session.cpp"
           grep -q "stage22" third_party/llama.cpp/src/llama-moe-cache.cpp && echo "VERIFIED stage22 in moe cache"
           grep -c "masked\*/ true" third_party/llama.cpp/common/speculative.cpp | sed 's/^/VERIFIED stage20 masked lines: /'
           rm -rf fork-files

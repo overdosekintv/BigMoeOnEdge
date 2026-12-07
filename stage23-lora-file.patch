@@ -1,0 +1,56 @@
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -1765,6 +1765,37 @@ bool Session::Impl::create_contexts(Opening & o) {
+                "process headroom %llu MiB",
+                first.cache_bytes >> 20, first.width,
+                (unsigned long long) (pio::mem_available_bytes() >> 20));
++    // [stage23] Optional LoRA: when Documents/bmoe-lora.gguf exists it is loaded and put on the context.
++    // Remove or rename the file to switch it off. The strength is 1.0 unless Documents/bmoe-lora.scale holds
++    // a number. Everything it does is logged with the "[stage23]" prefix; nothing happens without the file.
++    llama_adapter_lora * lora23 = nullptr;
++    float lora23_scale = 1.0f;
++    std::string lora23_path;
++    {
++        const char * home23 = getenv("HOME");
++        if (home23 != nullptr && *home23 != 0) {
++            lora23_path = std::string(home23) + "/Documents/bmoe-lora.gguf";
++            FILE * f23 = fopen(lora23_path.c_str(), "rb");
++            if (f23 != nullptr) {
++                fclose(f23);
++                const std::string sc_path = std::string(home23) + "/Documents/bmoe-lora.scale";
++                FILE * fs = fopen(sc_path.c_str(), "r");
++                if (fs != nullptr) {
++                    float v = 0.0f;
++                    if (fscanf(fs, "%f", &v) == 1 && v > 0.0f && v <= 4.0f) lora23_scale = v;
++                    fclose(fs);
++                }
++                lora23 = llama_adapter_lora_init(model.get(), lora23_path.c_str());
++                if (lora23 != nullptr) {
++                    log_printf(LogLevel::Info, "[stage23] LoRA file found and loaded: Documents/bmoe-lora.gguf, strength %.2f", (double) lora23_scale);
++                } else {
++                    log_printf(LogLevel::Warn, "[stage23] LoRA file Documents/bmoe-lora.gguf was found but could not be loaded for this model: running WITHOUT it");
++                }
++            } else {
++                log_printf(LogLevel::Info, "[stage23] no Documents/bmoe-lora.gguf: LoRA off");
++            }
++        }
++    }
+     const detail::ContextOpened opened = detail::open_with_fallbacks(
+         first, floors,
+         [&](const detail::ContextAsk & a) {
+@@ -1775,6 +1806,14 @@ bool Session::Impl::create_contexts(Opening & o) {
+             cparams.type_v = a.v_quantized ? v_planned : GGML_TYPE_F16;
+             cparams.n_ubatch = a.width;
+             c = llama_init_from_model(model.get(), cparams);
++            if (c && lora23) { // [stage23]
++                llama_adapter_lora * ads23[1] = { lora23 };
++                float sc23[1] = { lora23_scale };
++                const int32_t rc23 = llama_set_adapters_lora(c, ads23, 1, sc23);
++                log_printf(rc23 == 0 ? LogLevel::Info : LogLevel::Warn,
++                           "[stage23] LoRA put on the context: %s (strength %.2f)", rc23 == 0 ? "ON" : "FAILED, running without it",
++                           (double) lora23_scale);
++            }
+             draft_refused = false;
+             // dt:open.ctx.mtp
+             if (!c || !cfg.spec.uses_driver()) return c != nullptr;
