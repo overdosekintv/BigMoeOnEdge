@@ -1,0 +1,157 @@
+diff --git a/core/include/bmoe/measured_knobs.h b/core/include/bmoe/measured_knobs.h
+index 630f800..3201909 100644
+--- a/core/include/bmoe/measured_knobs.h
++++ b/core/include/bmoe/measured_knobs.h
+@@ -16,6 +16,7 @@
+ 
+ #include "bmoe/config.h"
+ #include "bmoe/hardware_profile.h"
++#include "bmoe/stage24.h"
+ 
+ #include <string>
+ #include <vector>
+@@ -315,7 +316,9 @@ struct MeasuredKnobs {
+     // 1 matched, -1 differed, 0 never compared.
+     int device_answer(const std::string & device) const {
+         for (const AnswerWord & w : device_answers)
+-            if (w.device == device) return w.verdict;
++            if (w.device == device)
++                // [stage24] bmoe-gpu.txt "all": a recorded difference is not held against the device.
++                return (w.verdict < 0 && stage24::gpu_mode() >= 2) ? 0 : w.verdict;
+         return 0;
+     }
+     // Replaces `device`'s word, or adds one. A word that says nothing (0) is not kept.
+diff --git a/core/include/bmoe/stage24.h b/core/include/bmoe/stage24.h
+new file mode 100644
+index 0000000..460d71b
+--- /dev/null
++++ b/core/include/bmoe/stage24.h
+@@ -0,0 +1,49 @@
++// [stage24] Two small switches read from files in the app's Documents folder (nothing set = the old behaviour).
++//   Documents/bmoe-gpu.txt      first word "prefill" : keep the GPU as the prompt device even if its self-check fails
++//                               first word "all"     : also keep the GPU for the whole model (experimental), even if
++//                                                      the self-check says its answers differ or the CPU is faster
++//   Documents/bmoe-threads.txt  a number 1..16       : decode thread count, and no thread trial
++// Remove or rename the file to go back.
++#pragma once
++
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++namespace bmoe {
++namespace stage24 {
++
++// 0 = old behaviour, 1 = prompt device kept, 2 = whole model kept on the GPU as well.
++inline int gpu_mode() {
++    const char * home = std::getenv("HOME");
++    if (home == nullptr || *home == 0) return 0;
++    const std::string path = std::string(home) + "/Documents/bmoe-gpu.txt";
++    FILE * f = std::fopen(path.c_str(), "r");
++    if (f == nullptr) return 0;
++    char buf[64] = {0};
++    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
++    std::fclose(f);
++    std::string s(buf, n);
++    size_t b = 0;
++    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
++    s = s.substr(b);
++    if (s.compare(0, 3, "all") == 0) return 2;
++    if (s.compare(0, 7, "prefill") == 0) return 1;
++    return 0;
++}
++
++// 0 = not set or not a valid number.
++inline int threads_override() {
++    const char * home = std::getenv("HOME");
++    if (home == nullptr || *home == 0) return 0;
++    const std::string path = std::string(home) + "/Documents/bmoe-threads.txt";
++    FILE * f = std::fopen(path.c_str(), "r");
++    if (f == nullptr) return 0;
++    int v = 0;
++    if (std::fscanf(f, "%d", &v) != 1) v = 0;
++    std::fclose(f);
++    return (v >= 1 && v <= 16) ? v : 0;
++}
++
++} // namespace stage24
++} // namespace bmoe
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+index 6536b77..a93b7fc 100644
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -32,6 +32,7 @@
+ #include "prompt_stream.h"
+ #include "knob_trial.h"
+ #include "device_answer.h"
++#include "bmoe/stage24.h"
+ #include "logit_agreement.h"
+ #include "../io/platform_io.h"
+ #include <chrono>
+@@ -2719,6 +2720,13 @@ bool Session::Impl::confirm_prefill_device(Opening & o) {
+                "KL mean %.4f max %.4f, host %.2f s, device %.2f s%s%s",
+                cfg.prefill.device.c_str(), want, rows, cmp.agree() * 100.0, cmp.nmse(), cmp.kld, cmp.kld_max, host_s,
+                dev_s, why.empty() ? "" : " - ", why.c_str());
++    if (!why.empty() && stage24::gpu_mode() >= 1) {
++        log_printf(LogLevel::Warn,
++                   "[stage24] bmoe-gpu.txt: %s is kept as the prefill device although its check failed (%s). If prompts "
++                   "come out broken, delete Documents/bmoe-gpu.txt",
++                   cfg.prefill.device.c_str(), why.c_str());
++        return true;
++    }
+     if (!why.empty()) {
+         prefill_check_refused = true;
+         const std::string perr = cfg.prefill.device + " is not kept as the prefill device: " + why;
+@@ -3362,6 +3370,16 @@ std::unique_ptr<Session> Session::open(const SessionConfig & cfg,
+         self->impl_->load_seconds += first_s;
+         return self;
+     }
++    // [stage24] "all": the check ran and was logged; the model stays on the GPU whatever it said. Nothing is
++    // recorded, so removing the file brings the old behaviour back on the next load.
++    if (check.ran && self && stage24::gpu_mode() >= 2 &&
++        (check.result.verdict != Verdict::Confirmed || check.cores_faster)) {
++        log_printf(LogLevel::Warn,
++                   "[stage24] bmoe-gpu.txt says all: the GPU keeps the model although its check %s. If the answers "
++                   "are broken, delete Documents/bmoe-gpu.txt and reopen the model",
++                   check.cores_faster ? "found the CPU faster" : "did not confirm it");
++        return self;
++    }
+     // dt:open.verdict
+     if (check.result.verdict == Verdict::Confirmed && !check.cores_faster) {
+         if (self) {
+@@ -3432,6 +3450,23 @@ std::unique_ptr<Session> Session::open_placed(const SessionConfig & cfg_in,
+             cfg_local.spec.source = DraftSource::none;
+         }
+     }
++    {
++        // [stage24] Documents/bmoe-threads.txt and Documents/bmoe-gpu.txt, both optional.
++        const int t24 = stage24::threads_override();
++        if (t24 > 0) {
++            log_printf(LogLevel::Info, "[stage24] Documents/bmoe-threads.txt: decode threads %d (was %d), no thread trial",
++                       t24, cfg_local.n_threads);
++            cfg_local.n_threads = t24;
++            cfg_local.trial.threads.clear();
++        } else {
++            log_printf(LogLevel::Info, "[stage24] decode threads %d (no Documents/bmoe-threads.txt)", cfg_local.n_threads);
++        }
++        const int g24 = stage24::gpu_mode();
++        log_printf(LogLevel::Info, "[stage24] GPU switch: %s",
++                   g24 == 2 ? "all (whole model kept on the GPU even if its check fails) - experimental"
++                   : g24 == 1 ? "prefill (GPU kept for prompts even if its check fails)"
++                              : "off (no Documents/bmoe-gpu.txt)");
++    }
+     const SessionConfig & cfg = cfg_local;
+     // [stage21-v2] The previous model was released just before this open; iOS hands its memory back a
+     // moment later. Wait (at most 3 s) until the free memory stops rising, so this model is sized
+@@ -3479,6 +3514,11 @@ std::unique_ptr<Session> Session::open_placed(const SessionConfig & cfg_in,
+     const auto run_answer_check = [&]() -> bool {
+         check->ran = true;
+         check->result = im.compare_device_answer(o);
++        if (stage24::gpu_mode() >= 2) {
++            // [stage24] logged by compare_device_answer above; the verdict is overridden at the entry.
++            detail::log_memory_snapshot("device-answer-checked");
++            return true;
++        }
+         if (check->result.verdict != detail::DeviceAnswer::Verdict::Confirmed) {
+             error = "the device's answers for this model were not confirmed";
+             return false;
