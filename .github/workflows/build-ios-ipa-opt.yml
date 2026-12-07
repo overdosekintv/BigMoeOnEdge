@@ -17,7 +17,7 @@ name: Build iOS IPA (unsigned, opt-io2-v1)
 
 on:
   push:
-    branches: [opt-io2-v1, opt-coldbench2-v1, opt-bfreq-v1]
+    branches: [opt-io2-v1, opt-coldbench2-v1, opt-bfreq-v1, opt-bfreq-v2]
   workflow_dispatch:
     inputs:
       skip_patches:
