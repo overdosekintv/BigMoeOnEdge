@@ -1,0 +1,134 @@
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+index bdc012d..590eaf5 100644
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -34,6 +34,8 @@
+ #include "device_answer.h"
+ #include "logit_agreement.h"
+ #include "../io/platform_io.h"
++#include <chrono>
++#include <thread>
+ #include "../io/mapping_release.h"
+ #include "../io/parallel_copy.h"
+ #include "../metrics/memory_snapshot.h"
+@@ -1711,6 +1713,16 @@ bool Session::Impl::create_contexts(Opening & o) {
+             first.cache_bytes = (size_t) want;
+         }
+     }
++    // [stage21-v2] With MTP on, a second context and the draft's own buffers sit beside the target,
++    // and on the 8 GB iPhone the free memory after loading is already thin (about 0.8 GB). Give the
++    // device expert cache a little back for it: 192 MiB, and never below 512 MiB left.
++    if (device_cache_armed && cfg.spec.is_mtp() && first.cache_bytes > ((size_t) 704 << 20)) {
++        const size_t was_mtp = first.cache_bytes;
++        first.cache_bytes -= (size_t) 192 << 20;
++        log_printf(LogLevel::Info,
++                   "[stage21-v2] MTP on: device expert cache %zu -> %zu MiB (192 MiB kept free for the draft)",
++                   was_mtp >> 20, first.cache_bytes >> 20);
++    }
+     // [i17diag] The plan beside the room there actually is, before llama.cpp is asked: on a phone
+     // the gap between the two is where a load that looked fine on paper is later killed, and the
+     // retries below only speak when an ask was refused — a first ask that opens can still leave
+@@ -1854,9 +1866,9 @@ uint64_t Session::Impl::draft_driver_device_bytes(Opening & o, uint32_t n_batch)
+     const GgufModelInfo & info = o.gguf();
+     if (!info.ok || info.n_embd <= 0) return 0;
+     const uint64_t row = sizeof(float) * (uint64_t) info.n_embd;
+-    if (draft_kind.is_head())
+-        return sizeof(float) * (uint64_t) (info.n_embd_out > 0 ? info.n_embd_out : info.n_embd) *
+-               ((uint64_t) n_batch + 1);
++    // [stage21-v2] The head's rows are read from host memory (masked extraction, stage20): no
++    // n_batch-wide device buffer is made, so none is asked for.
++    if (draft_kind.is_head()) return 0;
+     if (!cfg.spec.has_draft_file()) return 0;
+     const GgufModelInfo d = read_gguf_model_info(cfg.spec.draft_file().c_str());
+     return d.ok && d.n_target_layers > 0 ? row * (uint64_t) d.n_target_layers * n_batch : 0;
+@@ -3329,12 +3341,43 @@ std::unique_ptr<Session> Session::open(const SessionConfig & cfg,
+ // One opening of `cfg` as it stands. Where it asks for the device's answers to be compared
+ // (KnobTrialConfig::answer_device) and `check` is given, the comparison runs once the context exists,
+ // and an answer that is not confirmed ends this opening with nothing: the caller opens the cores.
+-std::unique_ptr<Session> Session::open_placed(const SessionConfig & cfg,
++std::unique_ptr<Session> Session::open_placed(const SessionConfig & cfg_in,
+                                               std::string & error,
+                                               IRouteTraceSink * route_trace,
+                                               IComputeTraceSink * compute_trace,
+                                               IIoTraceSink * io_trace,
+                                               AnswerCheck * check) {
++    // [stage21-v2] A model with no MTP head (a small test model, a quant made without the nextn
++    // tensors) cannot serve {spec=mtp}. The setting stays on from the last model, so rather than
++    // refuse the load, this opening runs without speculation and says so. Output is unchanged.
++    SessionConfig cfg_local = cfg_in;
++    if (cfg_local.spec.head_in_model()) {
++        const GgufModelInfo mi = read_gguf_model_info(cfg_local.model_path.c_str());
++        if (mi.ok && mi.n_nextn <= 0) {
++            log_printf(LogLevel::Warn,
++                       "[stage21-v2] this model has no MTP head (no nextn block): MTP is switched off for this load "
++                       "and it runs as a plain model");
++            cfg_local.spec.source = DraftSource::none;
++        }
++    }
++    const SessionConfig & cfg = cfg_local;
++    // [stage21-v2] The previous model was released just before this open; iOS hands its memory back a
++    // moment later. Wait (at most 3 s) until the free memory stops rising, so this model is sized
++    // against what is really free, and log the figures.
++    {
++        uint64_t prev = (uint64_t) pio::mem_available_bytes() >> 20;
++        log_printf(LogLevel::Info, "[stage21-v2] before opening a model: %llu MiB free", (unsigned long long) prev);
++        for (int i = 0; i < 6; ++i) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(500));
++            const uint64_t now = (uint64_t) pio::mem_available_bytes() >> 20;
++            if (now <= prev + 16) {
++                prev = std::max(prev, now);
++                break;
++            }
++            prev = now;
++        }
++        log_printf(LogLevel::Info, "[stage21-v2] the model opens with %llu MiB free", (unsigned long long) prev);
++    }
+     // Create the session first so its Impl destructor owns backend teardown from this point
+     // on: any failure below returns nullptr, destroying `self`, which frees the backend once.
+     std::unique_ptr<Session> self(new Session());
+@@ -4568,13 +4611,15 @@ struct Session::Impl::Turn {
+         {
+             const IExpertSource::Stats ds = moe.enabled ? im.source.stats() : IExpertSource::Stats{};
+             log_printf(LogLevel::Info,
+-                       "[i17diag] generation start: headroom %llu MiB, cache resident %llu MiB of "
+-                       "%llu MiB budget, %d tokens wanted",
++                       "[i17diag] generation start: headroom %llu MiB, HOST-side file cache (not the device cache) "
++                       "resident %llu MiB of %llu MiB budget, %d tokens wanted",
+                        (unsigned long long) (pio::mem_available_bytes() >> 20),
+                        (unsigned long long) (ds.cache_resident_bytes >> 20),
+                        (unsigned long long) (ds.cache_budget_bytes >> 20), n_predict);
+         }
+         int diag_last = 0; // [i17diag] n_gen at the last heartbeat line
++        // [stage21-v2] the device expert cache's own figures, counted from here (prefill excluded)
++        const CacheFillCounters v2_cf0 = cache_fill_counters();
+         // [opt-breakdown] cursors for the per-beat deltas of the breakdown line below
+         int diag_bd_last = 0;
+         double diag_bd_parse_s = 0.0, diag_bd_overhead_s = 0.0, diag_bd_batch_wait_s = 0.0;
+@@ -4626,9 +4671,25 @@ struct Session::Impl::Turn {
+                                n_gen, (unsigned long long) diag_min_headroom_mib, cf.sync_experts, cf.async_experts,
+                                (unsigned long long) (cf.bytes >> 20), cf.sync_wait_s);
+                 }
++                {
++                    // [stage21-v2] Device cache hit rate, estimated: an expert request is one per routed
++                    // expert per layer per token; those that had to be read from the file (waited on, or
++                    // read ahead) are misses. Counted since generation started.
++                    const CacheFillCounters cfv = cache_fill_counters();
++                    const double req = (double) (n_gen > 0 ? n_gen : 1) * (double) std::max(1, im.n_expert_used) *
++                                       (double) std::max(1, im.n_layer);
++                    const double miss_n = (double) (cfv.sync_experts - v2_cf0.sync_experts) +
++                                          (double) (cfv.async_experts - v2_cf0.async_experts);
++                    const double hit_pct = std::max(0.0, std::min(100.0, 100.0 * (1.0 - miss_n / req)));
++                    log_printf(LogLevel::Info,
++                               "[stage21-v2] device expert cache since generation start: ~%.0f of %.0f expert requests "
++                               "read from the file, estimated hit rate %.0f%%, %.1f MiB read per token",
++                               miss_n, req, hit_pct,
++                               (double) (cfv.bytes - v2_cf0.bytes) / 1048576.0 / (double) (n_gen > 0 ? n_gen : 1));
++                }
+                 log_printf(LogLevel::Info,
+-                           "[i17diag] gen %d: headroom %llu MiB, cache resident %llu of %llu MiB, "
+-                           "hits %lld/%lld, read %llu MiB, evictions %lld",
++                           "[i17diag] gen %d: headroom %llu MiB, HOST-side file cache (not the device cache) resident "
++                           "%llu of %llu MiB, hits %lld/%lld, read %llu MiB, evictions %lld",
+                            n_gen, (unsigned long long) (pio::mem_available_bytes() >> 20),
+                            (unsigned long long) (ds.cache_resident_bytes >> 20),
+                            (unsigned long long) (ds.cache_budget_bytes >> 20), ds.cache_hits,

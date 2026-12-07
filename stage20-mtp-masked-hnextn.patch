@@ -1,0 +1,17 @@
+diff --git a/third_party/llama.cpp/common/speculative.cpp b/third_party/llama.cpp/common/speculative.cpp
+index db54aef53..8d84520cd 100644
+--- a/third_party/llama.cpp/common/speculative.cpp
++++ b/third_party/llama.cpp/common/speculative.cpp
+@@ -2020,7 +2020,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
+ 
+-        llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
++        // [stage20-mtp-masked] masked extraction for the target too: the unmasked device rows
++        // reserve a full-width h_nextn device buffer (n_embd_out x (n_batch + n_seq_max) F32,
++       // e.g. 512 MiB wired at 16k batch) that tips memory-tight devices into a jetsam kill.
++        // Masked rows are the designed fallback: the draft reads the few host rows it needs.
++        llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ true);
+         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+ 
+         if (chain_heads) {
