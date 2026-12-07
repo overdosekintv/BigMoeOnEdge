@@ -17,7 +17,7 @@ name: Build iOS IPA (unsigned, opt-io2-v1)
 
 on:
   push:
-    branches: [opt-io2-v1, opt-coldbench2-v1, opt-bfreq-v1, opt-bfreq-v2]
+    branches: [opt-io2-v1, opt-coldbench2-v1, opt-bfreq-v1, opt-bfreq-v2, opt-bfreq-v2-m15]
   workflow_dispatch:
     inputs:
       skip_patches:
@@ -27,9 +27,15 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 180
     steps:
+      - name: Select the newest Xcode 26 on the image (this branch builds on macos-15 when macos-26 has no capacity)
+        run: |
+          ls -d /Applications/Xcode_26* 2>/dev/null | sort -V | tail -1 | tee /tmp/xc
+          if [ -s /tmp/xc ]; then sudo xcode-select -s "$(cat /tmp/xc)/Contents/Developer"; fi
+          xcodebuild -version
+
       - name: Checkout the fork (default branch)
         uses: actions/checkout@v7
 
