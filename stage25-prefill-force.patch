@@ -1,0 +1,74 @@
+diff --git a/core/include/bmoe/measured_knobs.h b/core/include/bmoe/measured_knobs.h
+index 3201909..20f07d3 100644
+--- a/core/include/bmoe/measured_knobs.h
++++ b/core/include/bmoe/measured_knobs.h
+@@ -283,6 +283,8 @@ struct MeasuredKnobs {
+         prefill.push_back(w);
+     }
+     bool prefill_refused(const std::string & device) const {
++        // [stage25] bmoe-gpu.txt "prefill": an earlier refusal is not held against the device.
++        if (stage24::gpu_mode() >= 1) return false;
+         const PrefillWord * w = device.empty() ? nullptr : prefill_word(device);
+         return w && (w->verdict < 0 || (w->verdict == 0 && w->unconfirmed >= prefill_unconfirmed_max));
+     }
+diff --git a/core/include/bmoe/stage24.h b/core/include/bmoe/stage24.h
+index 460d71b..07646d0 100644
+--- a/core/include/bmoe/stage24.h
++++ b/core/include/bmoe/stage24.h
+@@ -13,7 +13,8 @@
+ namespace bmoe {
+ namespace stage24 {
+ 
+-// 0 = old behaviour, 1 = prompt device kept, 2 = whole model kept on the GPU as well.
++// 0 = old behaviour, 1 = prefill: the GPU prompt device is armed again and kept (the "all" mode was removed in
++// stage25 and is read as off).
+ inline int gpu_mode() {
+     const char * home = std::getenv("HOME");
+     if (home == nullptr || *home == 0) return 0;
+@@ -27,7 +28,6 @@ inline int gpu_mode() {
+     size_t b = 0;
+     while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+     s = s.substr(b);
+-    if (s.compare(0, 3, "all") == 0) return 2;
+     if (s.compare(0, 7, "prefill") == 0) return 1;
+     return 0;
+ }
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+index a93b7fc..2741f92 100644
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -453,6 +453,7 @@ struct Session::Impl {
+     // Prefill on an accelerator (SessionConfig::prefill); null when off. Created before the model
+     // load, whose device list it holds, and opened after it.
+     std::unique_ptr<detail::PrefillPath> prefill;
++    bool prefill_forced25 = false;      // [stage25] kept by bmoe-gpu.txt although its check failed: nothing recorded
+     bool prefill_check_refused = false; // its check on this model refused it (confirm_prefill_device)
+ 
+     // Where the next graph actually goes: a device with no room right now leaves it on the host.
+@@ -2725,6 +2726,7 @@ bool Session::Impl::confirm_prefill_device(Opening & o) {
+                    "[stage24] bmoe-gpu.txt: %s is kept as the prefill device although its check failed (%s). If prompts "
+                    "come out broken, delete Documents/bmoe-gpu.txt",
+                    cfg.prefill.device.c_str(), why.c_str());
++        prefill_forced25 = true;
+         return true;
+     }
+     if (!why.empty()) {
+@@ -3462,6 +3464,9 @@ std::unique_ptr<Session> Session::open_placed(const SessionConfig & cfg_in,
+             log_printf(LogLevel::Info, "[stage24] decode threads %d (no Documents/bmoe-threads.txt)", cfg_local.n_threads);
+         }
+         const int g24 = stage24::gpu_mode();
++        log_printf(LogLevel::Info, "[stage25] the plan %s a GPU prompt device%s%s",
++                   cfg_local.prefill.device.empty() ? "has NO" : "arms",
++                   cfg_local.prefill.device.empty() ? "" : ": ", cfg_local.prefill.device.c_str());
+         log_printf(LogLevel::Info, "[stage24] GPU switch: %s",
+                    g24 == 2 ? "all (whole model kept on the GPU even if its check fails) - experimental"
+                    : g24 == 1 ? "prefill (GPU kept for prompts even if its check fails)"
+@@ -3579,7 +3584,7 @@ std::unique_ptr<Session> Session::open_placed(const SessionConfig & cfg_in,
+     // device, where it would not open (an allocation another program's memory can fail for a moment):
+     // that counts as one more load that did not keep it, not as a refusal.
+     // dt:open.prefill-record
+-    if (!cfg.prefill.device.empty())
++    if (!cfg.prefill.device.empty() && !im.prefill_forced25)
+         im.trials.result.set_prefill_word({cfg.prefill.device, im.prefill ? 1 : im.prefill_check_refused ? -1 : 0, 0});
+     im.describe_run(o);
+     im.warn_about_load(cfg);
